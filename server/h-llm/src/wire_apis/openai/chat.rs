@@ -1066,6 +1066,7 @@ mod tests {
         assert!(value.get("error").is_none());
     }
 
+    // @scenario LLM-STREAM-EVIDENCE-001 unit
     #[test]
     fn test_extract_sse_error_keeps_partial_text_reasoning_and_tool_calls() {
         for error_event_type in ["error", "", "message"] {

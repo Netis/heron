@@ -58,6 +58,7 @@ fn options(dir: &std::path::Path) -> DuckDbConfig {
     .unwrap()
 }
 
+// @scenario DUCKDB-JOURNAL-001 integration
 #[tokio::test]
 async fn journal_keeps_large_payload_outside_database_and_preserves_detail() {
     let dir = tempfile::tempdir().unwrap();
@@ -108,6 +109,7 @@ async fn journal_keeps_large_payload_outside_database_and_preserves_detail() {
     );
 }
 
+// @scenario DUCKDB-JOURNAL-001 integration
 #[tokio::test]
 async fn journal_durable_ingestion_does_not_wait_for_database_writer() {
     let dir = tempfile::tempdir().unwrap();

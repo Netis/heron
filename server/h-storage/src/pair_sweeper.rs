@@ -692,6 +692,7 @@ mod tests {
         assert!(error.is_panic());
     }
 
+    // @scenario STORAGE-DRAIN-001 fault
     #[tokio::test]
     async fn final_checkpoint_failure_is_observable() {
         let storage = Arc::new(StubStorage {

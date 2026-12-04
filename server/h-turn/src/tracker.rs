@@ -1439,6 +1439,7 @@ mod tests {
         assert_eq!(tracker.active_count(), 0);
     }
 
+    // @scenario TURN-COMPACT-001 unit
     #[test]
     fn compact_pending_preserves_pid_fallback_without_full_call_ownership() {
         let mut tracker = mk_tracker_no_grace();

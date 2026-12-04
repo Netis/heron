@@ -207,6 +207,84 @@
       "verification": [
         "e2e"
       ]
+    },
+    {
+      "id": "PROTO-STREAM-INTEGRITY-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-protocol",
+      "requirement": "SSE frames survive UTF-8, chunk, line-ending and capture-EOF boundaries.",
+      "invariant": "Received frames are preserved in order without duplicate events or replacement characters.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "PROTO-TCP-LIFECYCLE-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-protocol",
+      "requirement": "TCP half-close and out-of-order FIN preserve the opposite direction and missing bytes.",
+      "invariant": "A response closes once its own contiguous bytes reach FIN; retransmitted FIN cannot close both directions.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "LLM-STREAM-EVIDENCE-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-llm",
+      "requirement": "Chat and Responses streams retain provider errors and partial output.",
+      "invariant": "Provider terminal state is authoritative; a missing terminal never invents successful completion.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-COMPACT-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Pending turns keep grouping evidence without owning full request or response payloads.",
+      "invariant": "Releasing the stored call releases its payload while turn previews, identity and PID fallback remain correct.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "DUCKDB-JOURNAL-001",
+      "tier": 0,
+      "priority": "P0",
+      "module": "h-storage-duckdb",
+      "requirement": "Journal mode durably appends deduplicated payloads before asynchronous metadata indexing.",
+      "invariant": "Replay commits its cursor with indexed rows, survives restart and index failure, and hydrates exact payloads on detail reads.",
+      "verification": [
+        "integration",
+        "fault"
+      ]
+    },
+    {
+      "id": "STORAGE-DRAIN-001",
+      "tier": 0,
+      "priority": "P0",
+      "module": "h-storage",
+      "requirement": "Durable sink and maintenance shutdown finish pending writes and surface failures.",
+      "invariant": "Append, index and final-checkpoint failures reach supervision instead of reporting a successful drain.",
+      "verification": [
+        "fault"
+      ]
+    },
+    {
+      "id": "DUCKDB-RESOURCES-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-duckdb",
+      "requirement": "DuckDB resource settings reach the database and checkpoint waits for active writers.",
+      "invariant": "Configured worker, memory, reader and allocator limits are applied without losing an in-flight commit.",
+      "verification": [
+        "unit"
+      ]
     }
   ]
 }

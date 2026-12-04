@@ -1019,6 +1019,7 @@ mod tests {
         }
     }
 
+    // @scenario PROTO-STREAM-INTEGRITY-001 unit
     #[test]
     fn test_sse_utf8_survives_every_http_chunk_and_tcp_split() {
         for newline in ["\n", "\r\n"] {
@@ -1135,6 +1136,7 @@ mod tests {
         assert_eq!(output.len(), event_count);
     }
 
+    // @scenario PROTO-STREAM-INTEGRITY-001 unit
     #[test]
     fn test_sse_gzip_chunked_eof_recovers_buffered_payload_without_chunk_crlf() {
         use flate2::write::GzEncoder;

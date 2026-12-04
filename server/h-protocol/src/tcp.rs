@@ -1252,6 +1252,7 @@ mod tests {
         );
     }
 
+    // @scenario PROTO-TCP-LIFECYCLE-001 unit
     #[test]
     fn test_client_half_close_keeps_server_response_open() {
         use crate::net::TCP_FIN;
@@ -1319,6 +1320,7 @@ mod tests {
         }
     }
 
+    // @scenario PROTO-TCP-LIFECYCLE-001 unit
     #[test]
     fn test_server_fin_waits_for_missing_response_bytes() {
         use crate::net::TCP_FIN;

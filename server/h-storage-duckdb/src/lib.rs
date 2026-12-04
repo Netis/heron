@@ -525,6 +525,7 @@ mod resource_tests {
     use super::*;
     use h_common::config::DuckDbConfig;
 
+    // @scenario DUCKDB-RESOURCES-001 unit
     #[test]
     fn configured_connection_forwards_allocator_background_threads() {
         for enabled in [true, false] {
@@ -551,6 +552,7 @@ mod resource_tests {
         }
     }
 
+    // @scenario DUCKDB-RESOURCES-001 unit
     #[test]
     fn configured_connection_honors_threads_and_memory_limit() {
         let cfg = DuckDbConfig {
@@ -573,6 +575,7 @@ mod resource_tests {
         assert_eq!(backend.read_pool_size, 1);
     }
 
+    // @scenario DUCKDB-RESOURCES-001 unit
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn checkpoint_waits_for_active_writer_without_losing_commit() {
         let temp = tempfile::tempdir().unwrap();

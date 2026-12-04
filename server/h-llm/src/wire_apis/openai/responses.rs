@@ -1002,6 +1002,7 @@ mod tests {
         }
     }
 
+    // @scenario LLM-STREAM-EVIDENCE-001 unit
     #[test]
     fn test_error_event_preserves_partial_output_and_identity() {
         for event_type in ["error", "", "message"] {
@@ -1131,6 +1132,7 @@ mod tests {
         assert!(info.response_body.is_some());
     }
 
+    // @scenario LLM-STREAM-EVIDENCE-001 unit
     #[test]
     fn test_done_without_terminal_does_not_invent_completion() {
         let events = vec![

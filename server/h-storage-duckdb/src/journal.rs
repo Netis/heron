@@ -1618,6 +1618,7 @@ mod tests {
     }
 
     // Catches replaying committed metric deltas or treating dimensions as identity.
+    // @scenario DUCKDB-JOURNAL-001 integration
     #[tokio::test]
     async fn cursor_restart_does_not_duplicate_incremental_metrics() {
         let fixture = Fixture::new().await;
@@ -1798,6 +1799,7 @@ mod tests {
 
     // Catches advancing the cursor on an index error instead of retrying the
     // same durable batch. Only synthetic tables are removed and restored.
+    // @scenario DUCKDB-JOURNAL-001 fault
     #[tokio::test]
     async fn index_failure_keeps_cursor_and_retries_without_metric_duplicates() {
         let fixture = Fixture::new().await;

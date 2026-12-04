@@ -539,6 +539,7 @@ mod tests {
         assert_eq!(exchanges_count.load(Ordering::SeqCst), 3);
     }
 
+    // @scenario STORAGE-DRAIN-001 fault
     #[tokio::test]
     async fn durable_sink_propagates_append_failure_before_source_eof() {
         let backend = Arc::new(CountingBackend {
@@ -587,6 +588,7 @@ mod tests {
         drop((calls_tx, turns_tx, metrics_tx, exch_tx));
     }
 
+    // @scenario STORAGE-DRAIN-001 fault
     #[tokio::test]
     async fn durable_sink_drains_after_writes_and_surfaces_index_failure() {
         let backend = Arc::new(CountingBackend {
