@@ -6,6 +6,11 @@ mod distincts;
 mod exchanges;
 #[cfg(feature = "fault-injection")]
 pub mod fault_injection;
+mod journal;
+#[cfg(test)]
+mod journal_contract_tests;
+#[cfg(test)]
+mod journal_read_tests;
 mod metrics;
 mod pool;
 mod retention;
@@ -59,6 +64,7 @@ pub struct DuckDbBackend {
     /// rebuild the reader pool at the same size.
     pub(crate) read_pool_size: usize,
     connection_config: h_common::config::DuckDbConfig,
+    pub(crate) journal: Option<Arc<journal::Journal>>,
     /// Per-backend armed-fault set. Only present when the
     /// `fault-injection` feature is enabled; shared by reference with
     /// `read_pool` so writer-path and reader-path injections both see
@@ -99,6 +105,20 @@ impl DuckDbBackend {
                 })?;
             }
         }
+        let journal = if options.journal {
+            if path == ":memory:" || path.is_empty() {
+                return Err(AppError::Config(
+                    "journal mode requires an on-disk DuckDB path".into(),
+                ));
+            }
+            let mut dir = std::path::PathBuf::from(path).into_os_string();
+            dir.push(".journal");
+            Some(Arc::new(journal::Journal::open(std::path::Path::new(
+                &dir,
+            ))?))
+        } else {
+            None
+        };
         let calls_writer = Self::configured_connection(path, options)?;
         let turns_writer = calls_writer
             .try_clone()
@@ -140,6 +160,7 @@ impl DuckDbBackend {
             db_path: path.to_string(),
             read_pool_size: pool_size,
             connection_config: options.clone(),
+            journal,
             #[cfg(feature = "fault-injection")]
             fault_set,
         })
@@ -188,7 +209,45 @@ impl DuckDbBackend {
 #[async_trait]
 impl StorageBackend for DuckDbBackend {
     async fn init(&self) -> Result<()> {
-        schema::init(self).await
+        schema::init(self).await?;
+        let writer = self.write_spans_conn.clone();
+        tokio::task::spawn_blocking(move || {
+            let conn = writer
+                .lock()
+                .map_err(|e| AppError::Storage(format!("lock journal schema writer: {e}")))?;
+            journal::init_schema(&conn)
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("journal schema task failed: {e}")))??;
+        if let Some(journal) = &self.journal {
+            journal.start(self.write_spans_conn.clone())?;
+        }
+        Ok(())
+    }
+
+    fn durable_ingestion(&self) -> bool {
+        self.journal.is_some()
+    }
+
+    async fn flush_pending(&self) -> Result<()> {
+        if let Some(journal) = &self.journal {
+            journal.drain().await?;
+            let status = journal.status();
+            tracing::info!(
+                durable = status.durable,
+                indexed = status.indexed,
+                "journal index drained"
+            );
+        }
+        Ok(())
+    }
+
+    async fn write_metric_batch(
+        &self,
+        wide: Vec<LlmMetric>,
+        finish: Vec<LlmFinishMetric>,
+    ) -> Result<()> {
+        self.write_journal_metric_batch(wide, finish).await
     }
 
     async fn write_spans(&self, calls: Vec<LlmCall>) -> Result<()> {

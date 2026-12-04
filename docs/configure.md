@@ -242,6 +242,49 @@ through the service manager as well, and tune pipeline queues and batch size for
 large bodies. CLI `-i` and `--pcap-file` replace pipeline definitions with defaults;
 to retain these queue settings, define the source in the config instead.
 
+### Sequential journal ingestion (opt-in)
+
+```toml
+[storage.duckdb]
+path = "data/heron.duckdb"
+journal = true
+
+[storage.retention]
+enabled = false
+```
+
+Journal mode appends full captured bodies and headers to segmented files beside
+`<database-path>.journal`. Equal payload bytes share a reference while present in
+a bounded recent-content cache. DuckDB stores small metadata and typed references;
+call/HTTP details read the payload on demand. Legacy inline records remain readable.
+Lists and lite turn views do not read payload files; token-estimation flags are
+computed before externalizing the response. This changes storage, not the upstream
+body-cap policy or SSE reconstruction behavior.
+
+A write acknowledgement means the payload and record files have been synced.
+One independent index worker reads bounded metadata batches from disk. Each index
+transaction commits its rows, payload references and journal cursor together;
+failed indexing retries the same durable records, including after a restart.
+There is no in-memory backlog proportional to the journal size. Shutdown waits
+for indexing to reach the durable watermark before final pairing maintenance.
+A failed append stops the supervised capture pipeline rather than dropping a
+batch. Disk capacity still bounds ingestion; monitor free space and the logged
+`durable`/`indexed` watermarks and index errors.
+
+Files rotate at a 64 MiB target; an individual larger payload is kept intact.
+Metadata batches target 256 KiB with a 16 MiB format ceiling per record/batch;
+wide and finish metric rows are committed together. Recovery repairs only an
+incomplete final frame; a complete checksum mismatch or non-final damaged segment
+is an error. Keep the database and its journal directory together when moving or
+removing a dataset. Disabling journal mode does not convert existing external
+payloads back into inline bodies or erase their files.
+
+Automatic row retention is rejected for journal-owned datasets, including after
+journal mode is disabled. It cannot reclaim a shared segment by deleting only
+one database row. Manage the complete dataset's lifetime explicitly; segment
+compaction and automatic journal retention are not implemented. The default
+`journal = false` retains the existing inline backend and retention behavior.
+
 ### ClickHouse-specific
 
 ```toml

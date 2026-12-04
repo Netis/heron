@@ -5,7 +5,8 @@ use h_common::error::{AppError, Result};
 use h_protocol::HttpExchange;
 use h_storage::query::*;
 
-use crate::util::{headers_to_json, render_body_for_detail, us_to_timestamp};
+use crate::journal::{Journal, Table};
+use crate::util::{headers_to_json, payload_utf8, render_body_for_detail, us_to_timestamp};
 use crate::DuckDbBackend;
 
 struct PreparedExchange {
@@ -69,6 +70,33 @@ fn prepare_exchange(x: HttpExchange) -> PreparedExchange {
     }
 }
 
+impl PreparedExchange {
+    fn parameters(&self) -> Vec<&dyn duckdb::ToSql> {
+        let p = self;
+        vec![
+            &p.id,
+            &p.source_id,
+            &p.client_ip,
+            &p.client_port,
+            &p.server_ip,
+            &p.server_port,
+            &p.method,
+            &p.uri,
+            &p.request_headers,
+            &p.request_body,
+            &p.status,
+            &p.response_headers,
+            &p.response_body,
+            &p.is_sse,
+            &p.sse_event_count,
+            &p.sse_data_bytes,
+            &p.request_time,
+            &p.response_first_byte_time,
+            &p.response_complete_time,
+        ]
+    }
+}
+
 impl DuckDbBackend {
     pub(crate) async fn write_exchanges(&self, exchanges: Vec<HttpExchange>) -> Result<()> {
         if exchanges.is_empty() {
@@ -85,9 +113,18 @@ impl DuckDbBackend {
             }
         }
         let conn = self.write_exchanges_conn.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             let prepared: Vec<PreparedExchange> =
                 exchanges.into_iter().map(prepare_exchange).collect();
+
+            if let Some(journal) = journal {
+                let rows = prepared
+                    .iter()
+                    .map(|p| crate::journal::row(crate::journal::Table::Exchanges, &p.parameters()))
+                    .collect::<Result<Vec<_>>>()?;
+                return journal.append(rows);
+            }
 
             let conn = conn
                 .lock()
@@ -97,27 +134,7 @@ impl DuckDbBackend {
                 .map_err(|e| AppError::Storage(format!("failed to create appender: {e}")))?;
             for p in &prepared {
                 appender
-                    .append_row(duckdb::params![
-                        p.id,
-                        p.source_id,
-                        p.client_ip,
-                        p.client_port,
-                        p.server_ip,
-                        p.server_port,
-                        p.method,
-                        p.uri,
-                        p.request_headers,
-                        p.request_body,
-                        p.status,
-                        p.response_headers,
-                        p.response_body,
-                        p.is_sse,
-                        p.sse_event_count,
-                        p.sse_data_bytes,
-                        p.request_time,
-                        p.response_first_byte_time,
-                        p.response_complete_time,
-                    ])
+                    .append_row(p.parameters().as_slice())
                     .map_err(|e| AppError::Storage(format!("failed to append exchange: {e}")))?;
             }
             appender
@@ -178,7 +195,17 @@ impl DuckDbBackend {
                 })
             });
             match result {
-                Ok(d) => Ok(Some(d)),
+                Ok(mut detail) => {
+                    if let Some(payload) = Journal::hydrate(&conn, Table::Exchanges, &id)? {
+                        detail.request_body = render_body_for_detail(payload.request_body);
+                        detail.response_body = render_body_for_detail(payload.response_body);
+                        detail.request_headers = payload_utf8(payload.request_headers)?
+                            .unwrap_or_else(|| "[]".to_string());
+                        detail.response_headers = payload_utf8(payload.response_headers)?
+                            .unwrap_or_else(|| "[]".to_string());
+                    }
+                    Ok(Some(detail))
+                }
                 Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(AppError::Storage(format!(
                     "failed to query http_exchange by id: {e}"

@@ -7,9 +7,10 @@ use h_common::error::{AppError, Result};
 use h_metrics::model::{LlmFinishMetric, LlmMetric};
 use h_storage::query::*;
 
+use crate::journal::{Journal, Table};
 use crate::util::{
     build_dimension_where, build_dimension_where_for_group, escape_standard,
-    parse_json_string_list, sql_in_list, us_to_timestamp,
+    parse_json_string_list, payload_utf8, sql_in_list, us_to_timestamp,
 };
 use crate::DuckDbBackend;
 
@@ -214,7 +215,104 @@ const SUM_FIELDS: &[&str] = &[
 /// rows under a grouped query).
 const MAX_FIELDS: &[&str] = &["active_calls_max"];
 
+impl PreparedMetric {
+    fn parameters(&self) -> Vec<&dyn duckdb::ToSql> {
+        let p = self;
+        let m = &p.inner;
+        vec![
+            &p.timestamp,
+            &p.source_id,
+            &p.granularity,
+            &p.wire_api,
+            &p.model,
+            &p.server_ip,
+            &m.call_count,
+            &m.stream_count,
+            &m.non_stream_count,
+            &m.active_calls_sum,
+            &m.active_calls_sample_count,
+            &m.active_calls_max,
+            &m.total_input_tokens,
+            &m.input_token_count,
+            &m.total_output_tokens,
+            &m.output_token_count,
+            &m.total_cache_read_input_tokens,
+            &m.total_cache_creation_input_tokens,
+            &m.error_count,
+            &m.error_4xx_count,
+            &m.error_429_count,
+            &m.error_5xx_count,
+            &m.ttft_sum,
+            &m.ttft_count,
+            &m.ttft_p50,
+            &m.ttft_p95,
+            &m.ttft_p99,
+            &m.ttft_stream_sum,
+            &m.ttft_stream_count,
+            &m.ttft_stream_p50,
+            &m.ttft_stream_p95,
+            &m.ttft_stream_p99,
+            &m.ttft_nonstream_sum,
+            &m.ttft_nonstream_count,
+            &m.ttft_nonstream_p50,
+            &m.ttft_nonstream_p95,
+            &m.ttft_nonstream_p99,
+            &m.e2e_sum,
+            &m.e2e_count,
+            &m.e2e_p50,
+            &m.e2e_p95,
+            &m.e2e_p99,
+            &m.tpot_sum,
+            &m.tpot_count,
+            &m.tpot_p50,
+            &m.tpot_p95,
+            &m.tpot_p99,
+            &m.tool_surface,
+        ]
+    }
+}
+
+fn finish_parameters<'a>(ts: &'a Value, m: &'a LlmFinishMetric) -> Vec<&'a dyn duckdb::ToSql> {
+    vec![
+        ts,
+        &m.source_id,
+        &m.granularity,
+        &m.wire_api,
+        &m.model,
+        &m.server_ip,
+        &m.finish_reason,
+        &m.count,
+    ]
+}
+
 impl DuckDbBackend {
+    pub(crate) async fn write_journal_metric_batch(
+        &self,
+        wide: Vec<LlmMetric>,
+        finish: Vec<LlmFinishMetric>,
+    ) -> Result<()> {
+        let Some(journal) = self.journal.clone() else {
+            self.write_metrics(wide).await?;
+            return self.write_finish_metrics(finish).await;
+        };
+        tokio::task::spawn_blocking(move || {
+            let prepared: Vec<_> = wide.into_iter().map(prepare_metric).collect();
+            let mut rows = prepared
+                .iter()
+                .map(|p| crate::journal::row(crate::journal::Table::Metrics, &p.parameters()))
+                .collect::<Result<Vec<_>>>()?;
+            for m in finish {
+                let ts = Value::Timestamp(TimeUnit::Microsecond, m.timestamp_us);
+                rows.push(crate::journal::row(
+                    crate::journal::Table::FinishMetrics,
+                    &finish_parameters(&ts, &m),
+                )?);
+            }
+            journal.append(rows)
+        })
+        .await
+        .map_err(|e| AppError::Storage(format!("journal metrics task failed: {e}")))?
+    }
     pub(crate) async fn write_metrics(&self, metrics: Vec<LlmMetric>) -> Result<()> {
         if metrics.is_empty() {
             return Ok(());
@@ -230,8 +328,17 @@ impl DuckDbBackend {
             }
         }
         let conn = self.write_metrics_conn.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             let prepared: Vec<PreparedMetric> = metrics.into_iter().map(prepare_metric).collect();
+
+            if let Some(journal) = journal {
+                let rows = prepared
+                    .iter()
+                    .map(|p| crate::journal::row(crate::journal::Table::Metrics, &p.parameters()))
+                    .collect::<Result<Vec<_>>>()?;
+                return journal.append(rows);
+            }
 
             let conn = conn
                 .lock()
@@ -240,58 +347,8 @@ impl DuckDbBackend {
                 .appender("llm_metrics")
                 .map_err(|e| AppError::Storage(format!("failed to create appender: {e}")))?;
             for p in &prepared {
-                let m = &p.inner;
                 appender
-                    .append_row(duckdb::params![
-                        p.timestamp,
-                        p.source_id,
-                        p.granularity,
-                        p.wire_api,
-                        p.model,
-                        p.server_ip,
-                        m.call_count,
-                        m.stream_count,
-                        m.non_stream_count,
-                        m.active_calls_sum,
-                        m.active_calls_sample_count,
-                        m.active_calls_max,
-                        m.total_input_tokens,
-                        m.input_token_count,
-                        m.total_output_tokens,
-                        m.output_token_count,
-                        m.total_cache_read_input_tokens,
-                        m.total_cache_creation_input_tokens,
-                        m.error_count,
-                        m.error_4xx_count,
-                        m.error_429_count,
-                        m.error_5xx_count,
-                        m.ttft_sum,
-                        m.ttft_count,
-                        m.ttft_p50,
-                        m.ttft_p95,
-                        m.ttft_p99,
-                        m.ttft_stream_sum,
-                        m.ttft_stream_count,
-                        m.ttft_stream_p50,
-                        m.ttft_stream_p95,
-                        m.ttft_stream_p99,
-                        m.ttft_nonstream_sum,
-                        m.ttft_nonstream_count,
-                        m.ttft_nonstream_p50,
-                        m.ttft_nonstream_p95,
-                        m.ttft_nonstream_p99,
-                        m.e2e_sum,
-                        m.e2e_count,
-                        m.e2e_p50,
-                        m.e2e_p95,
-                        m.e2e_p99,
-                        m.tpot_sum,
-                        m.tpot_count,
-                        m.tpot_p50,
-                        m.tpot_p95,
-                        m.tpot_p99,
-                        m.tool_surface.as_deref(),
-                    ])
+                    .append_row(p.parameters().as_slice())
                     .map_err(|e| AppError::Storage(format!("failed to append metric: {e}")))?;
             }
             appender
@@ -322,6 +379,7 @@ impl DuckDbBackend {
         // — they always come in pairs from the bucket finalizer and writing
         // them on the same connection avoids cross-table interleaving.
         let conn = self.write_metrics_conn.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             // Pre-format the timestamp Value outside the writer lock, same
             // pattern as `prepare_metric`.
@@ -329,6 +387,19 @@ impl DuckDbBackend {
                 .into_iter()
                 .map(|m| (Value::Timestamp(TimeUnit::Microsecond, m.timestamp_us), m))
                 .collect();
+
+            if let Some(journal) = journal {
+                let rows = prepared
+                    .iter()
+                    .map(|(ts, m)| {
+                        crate::journal::row(
+                            crate::journal::Table::FinishMetrics,
+                            &finish_parameters(ts, m),
+                        )
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                return journal.append(rows);
+            }
 
             let conn = conn
                 .lock()
@@ -338,16 +409,7 @@ impl DuckDbBackend {
             })?;
             for (ts, m) in &prepared {
                 appender
-                    .append_row(duckdb::params![
-                        ts,
-                        m.source_id,
-                        m.granularity,
-                        m.wire_api,
-                        m.model,
-                        m.server_ip,
-                        m.finish_reason,
-                        m.count,
-                    ])
+                    .append_row(finish_parameters(ts, m).as_slice())
                     .map_err(|e| {
                         AppError::Storage(format!("failed to append finish metric: {e}"))
                     })?;
@@ -383,7 +445,8 @@ impl DuckDbBackend {
             let fields_sql = field_exprs.join(", ");
             let rows = if let Some(ref group_by) = query.group_by {
                 // Grouped query: aggregate across the group dimension plus source_id.
-                let dim_where = build_dimension_where_for_group(&query.filter, group_by, escape_standard);
+                let dim_where =
+                    build_dimension_where_for_group(&query.filter, group_by, escape_standard);
                 let sql = format!(
                     "SELECT epoch(timestamp) AS ts, {group_by}, {fields_sql} \
                      FROM llm_metrics \
@@ -582,7 +645,8 @@ impl DuckDbBackend {
             let limit = query.limit;
             // Per-(wire_api, model) breakdown shares the grouped-tier logic:
             // both dimensions are always specific, server_ip follows filter.
-            let dim_where = build_dimension_where_for_group(&query.filter, "wire_api", escape_standard);
+            let dim_where =
+                build_dimension_where_for_group(&query.filter, "wire_api", escape_standard);
             let gran = metrics_granularity_for_range(&query.time_range);
 
             let sql = format!(
@@ -925,18 +989,19 @@ impl DuckDbBackend {
         // endpoint. We filter for shape (`headers LIKE '[%'`,
         // `body LIKE '{%'`) in Rust below.
         let body_sql = "SELECT server_ip, server_port,
-                response_headers, request_headers, request_body, response_body
+                response_headers, request_headers, request_body, response_body, id
              FROM (
-                SELECT server_ip, server_port,
+                SELECT server_ip, server_port, id,
                        response_headers, request_headers,
                        request_body, response_body,
                        ROW_NUMBER() OVER (
                            PARTITION BY server_ip, server_port
-                           ORDER BY request_time DESC
+                           ORDER BY request_time DESC, id ASC
                        ) AS rn
                 FROM spans
                 WHERE request_time >= ? AND request_time < ?
-             ) WHERE rn <= 5";
+             ) WHERE rn <= 5
+             ORDER BY server_ip, server_port, rn, id";
 
         let mut stmt = conn
             .prepare(body_sql)
@@ -954,18 +1019,27 @@ impl DuckDbBackend {
             let server_port: u16 = row
                 .get(1)
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
-            let resp_h: Option<String> = row
+            let mut resp_h: Option<String> = row
                 .get(2)
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
-            let req_h: Option<String> = row
+            let mut req_h: Option<String> = row
                 .get(3)
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
-            let req_b: Option<String> = row
+            let mut req_b: Option<String> = row
                 .get(4)
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
-            let resp_b: Option<String> = row
+            let mut resp_b: Option<String> = row
                 .get(5)
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
+            let id: String = row
+                .get(6)
+                .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
+            if let Some(payload) = Journal::hydrate_sample(conn, Table::Spans, &id, 32768, 8192)? {
+                resp_h = payload_utf8(payload.response_headers)?;
+                req_h = payload_utf8(payload.request_headers)?;
+                req_b = payload_utf8(payload.request_body)?;
+                resp_b = payload_utf8(payload.response_body)?;
+            }
 
             let entry = out
                 .entry((server_ip, server_port))

@@ -754,6 +754,10 @@ pub struct DuckDbConfig {
     /// None preserves DuckDB's default allocator policy.
     #[serde(default)]
     pub allocator_background_threads: Option<bool>,
+    /// Persist records to a local segmented journal before asynchronous indexing.
+    /// Requires an on-disk database and explicit journal-directory lifecycle management.
+    #[serde(default)]
+    pub journal: bool,
 }
 
 impl Default for DuckDbConfig {
@@ -764,6 +768,7 @@ impl Default for DuckDbConfig {
             memory_limit_mb: None,
             read_pool_size: None,
             allocator_background_threads: None,
+            journal: false,
         }
     }
 }
@@ -3485,6 +3490,7 @@ threads = 1
 memory_limit_mb = 256
 read_pool_size = 1
 allocator_background_threads = true
+journal = true
 "#,
         );
         let json = serde_json::to_value(cfg.storage.duckdb).unwrap();
@@ -3492,5 +3498,6 @@ allocator_background_threads = true
         assert_eq!(json["memory_limit_mb"], 256);
         assert_eq!(json["read_pool_size"], 1);
         assert_eq!(json["allocator_background_threads"], true);
+        assert_eq!(json["journal"], true);
     }
 }

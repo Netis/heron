@@ -7,8 +7,10 @@ use h_common::process::ProcessInfo;
 use h_llm::model::LlmCall;
 use h_storage::query::*;
 
+use crate::journal::Journal;
 use crate::util::{
-    derive_tokens_estimated, headers_to_json, parse_json_string_list, us_to_timestamp,
+    derive_tokens_estimated, headers_to_json, hydrate_span_payload, parse_json_string_list,
+    us_to_timestamp,
 };
 use crate::DuckDbBackend;
 
@@ -140,12 +142,8 @@ fn read_calls_by_ids_sync(
     let placeholders = std::iter::repeat_n("?", span_ids.len())
         .collect::<Vec<_>>()
         .join(", ");
-    // Lite mode (`include_bodies = false`) selects `NULL` for the four
-    // heavy fields directly in SQL, so DuckDB never reads the body
-    // pages off disk and the rows never need to be transferred to
-    // Rust as Strings. The downstream `tokens_estimated` derivation
-    // falls back to `false` when response_body is missing — documented
-    // on `StorageBackend::query_trace_spans`.
+    // Lite mode selects NULL for payload fields and only consults the indexed
+    // token-estimation flag; it never opens a journal payload segment.
     let body_columns: &str = if include_bodies {
         "request_body, response_body, request_headers, response_headers"
     } else {
@@ -168,7 +166,7 @@ fn read_calls_by_ids_sync(
             {body_columns}
         FROM spans
         WHERE id IN ({placeholders})
-        ORDER BY request_time ASC, complete_time ASC"
+        ORDER BY request_time ASC, complete_time ASC, id ASC"
     );
 
     let mut stmt = conn
@@ -262,13 +260,75 @@ fn read_calls_by_ids_sync(
                 .map_err(|e| AppError::Storage(format!("read error: {e}")))?,
         });
         let last = items.last_mut().expect("just pushed");
-        last.tokens_estimated = derive_tokens_estimated(
-            last.input_tokens,
-            last.output_tokens,
-            last.response_body.as_deref(),
-        );
+        let estimated = if include_bodies {
+            match hydrate_span_payload(conn, &last.id)? {
+                Some(payload) => {
+                    last.request_body = payload.request_body;
+                    last.response_body = payload.response_body;
+                    last.request_headers = payload.request_headers;
+                    last.response_headers = payload.response_headers;
+                    Some(payload.tokens_estimated)
+                }
+                None => None,
+            }
+        } else {
+            Journal::estimated(conn, &last.id)?
+        };
+        last.tokens_estimated = estimated.unwrap_or_else(|| {
+            derive_tokens_estimated(
+                last.input_tokens,
+                last.output_tokens,
+                last.response_body.as_deref(),
+            )
+        });
     }
     Ok(items)
+}
+
+impl PreparedCall {
+    fn parameters(&self) -> Vec<&dyn duckdb::ToSql> {
+        let p = self;
+        vec![
+            &p.id,
+            &p.source_id,
+            &p.client_ip,
+            &p.client_port,
+            &p.server_ip,
+            &p.server_port,
+            &p.request_time,
+            &p.response_time,
+            &p.complete_time,
+            &p.wire_api,
+            &p.model,
+            &p.api_type,
+            &p.is_stream,
+            &p.request_path,
+            &p.status_code,
+            &p.finish_reason,
+            &p.input_tokens,
+            &p.output_tokens,
+            &p.total_tokens,
+            &p.cache_read_input_tokens,
+            &p.cache_creation_input_tokens,
+            &p.ttft_ms,
+            &p.e2e_latency_ms,
+            &p.request_body,
+            &p.response_body,
+            &p.response_id,
+            &p.request_headers,
+            &p.response_headers,
+            &p.is_agent_request,
+            &p.tool_surface,
+            &p.agent_topology,
+            &p.tool_call_count,
+            &p.tool_names_json,
+            &p.body_bytes_dropped,
+            &p.process_pid,
+            &p.process_comm,
+            &p.process_exe,
+            &"llm",
+        ]
+    }
 }
 
 impl DuckDbBackend {
@@ -287,10 +347,19 @@ impl DuckDbBackend {
             }
         }
         let conn = self.write_spans_conn.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             // Serialize/format outside the writer Mutex so the lock is held
             // only for the append + flush.
             let prepared: Vec<PreparedCall> = calls.into_iter().map(prepare_call).collect();
+
+            if let Some(journal) = journal {
+                let rows = prepared
+                    .iter()
+                    .map(|p| crate::journal::row(crate::journal::Table::Spans, &p.parameters()))
+                    .collect::<Result<Vec<_>>>()?;
+                return journal.append(rows);
+            }
 
             let conn = conn
                 .lock()
@@ -300,49 +369,7 @@ impl DuckDbBackend {
                 .map_err(|e| AppError::Storage(format!("failed to create appender: {e}")))?;
             for p in &prepared {
                 appender
-                    .append_row(duckdb::params![
-                        p.id,
-                        p.source_id,
-                        p.client_ip,
-                        p.client_port,
-                        p.server_ip,
-                        p.server_port,
-                        p.request_time,
-                        p.response_time,
-                        p.complete_time,
-                        p.wire_api,
-                        p.model,
-                        p.api_type,
-                        p.is_stream,
-                        p.request_path,
-                        p.status_code,
-                        p.finish_reason,
-                        p.input_tokens,
-                        p.output_tokens,
-                        p.total_tokens,
-                        p.cache_read_input_tokens,
-                        p.cache_creation_input_tokens,
-                        p.ttft_ms,
-                        p.e2e_latency_ms,
-                        p.request_body,
-                        p.response_body,
-                        p.response_id,
-                        p.request_headers,
-                        p.response_headers,
-                        p.is_agent_request,
-                        p.tool_surface,
-                        p.agent_topology,
-                        p.tool_call_count,
-                        p.tool_names_json,
-                        p.body_bytes_dropped,
-                        p.process_pid,
-                        p.process_comm,
-                        p.process_exe,
-                        // `kind` (tail column). Every wire-captured span is an
-                        // LLM call today; written as a literal so the domain
-                        // model stays free of a field that has one value.
-                        "llm",
-                    ])
+                    .append_row(p.parameters().as_slice())
                     .map_err(|e| AppError::Storage(format!("failed to append call: {e}")))?;
             }
             appender
@@ -515,8 +542,12 @@ impl DuckDbBackend {
                 let response_body: Option<String> = row
                     .get(16)
                     .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
-                let tokens_estimated =
-                    derive_tokens_estimated(input_tokens, output_tokens, response_body.as_deref());
+                let id: String = row
+                    .get(0)
+                    .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
+                let tokens_estimated = Journal::estimated(&conn, &id)?.unwrap_or_else(|| {
+                    derive_tokens_estimated(input_tokens, output_tokens, response_body.as_deref())
+                });
                 let tool_names_json: Option<String> = row
                     .get(21)
                     .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
@@ -527,9 +558,7 @@ impl DuckDbBackend {
                 let process = read_process(row, 22, 23, 24)
                     .map_err(|e| AppError::Storage(format!("read error: {e}")))?;
                 items.push(SpanListItem {
-                    id: row
-                        .get(0)
-                        .map_err(|e| AppError::Storage(format!("read error: {e}")))?,
+                    id,
                     source_id: row
                         .get(1)
                         .map_err(|e| AppError::Storage(format!("read error: {e}")))?,
@@ -677,7 +706,16 @@ impl DuckDbBackend {
             });
 
             match result {
-                Ok(detail) => Ok(Some(detail)),
+                Ok(mut detail) => {
+                    if let Some(payload) = hydrate_span_payload(&conn, &id)? {
+                        detail.request_body = payload.request_body;
+                        detail.response_body = payload.response_body;
+                        detail.request_headers = payload.request_headers;
+                        detail.response_headers = payload.response_headers;
+                        detail.tokens_estimated = payload.tokens_estimated;
+                    }
+                    Ok(Some(detail))
+                }
                 Err(duckdb::Error::QueryReturnedNoRows) => Ok(None),
                 Err(e) => Err(AppError::Storage(format!(
                     "failed to query call by id: {e}"

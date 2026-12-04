@@ -2,7 +2,7 @@ use async_trait::async_trait;
 use h_llm::model::LlmCall;
 use h_metrics::model::{LlmFinishMetric, LlmMetric};
 use h_protocol::HttpExchange;
-use h_turn::{Trace, PairCandidate};
+use h_turn::{PairCandidate, Trace};
 
 use crate::query::*;
 use crate::retention::{RetentionPolicy, RetentionReport};
@@ -13,6 +13,27 @@ use h_common::error::Result;
 pub trait StorageBackend: Send + Sync {
     /// Create tables/schemas if they don't exist.
     async fn init(&self) -> Result<()>;
+
+    /// True when write acknowledgements refer to a durable local journal.
+    /// Such an ingestion failure must stop the pipeline instead of dropping a batch.
+    fn durable_ingestion(&self) -> bool {
+        false
+    }
+
+    /// Wait for accepted durable records to become visible in the query index.
+    async fn flush_pending(&self) -> Result<()> {
+        Ok(())
+    }
+
+    /// Keep wide and finish metrics in one durable ingestion unit when supported.
+    async fn write_metric_batch(
+        &self,
+        wide: Vec<LlmMetric>,
+        finish: Vec<LlmFinishMetric>,
+    ) -> Result<()> {
+        self.write_metrics(wide).await?;
+        self.write_finish_metrics(finish).await
+    }
 
     /// Batch-write LlmCall records. Takes ownership so the backend can move
     /// the batch into a blocking task without an extra clone.

@@ -8,12 +8,20 @@ use crate::DuckDbBackend;
 
 impl DuckDbBackend {
     pub(crate) async fn apply_retention(&self, policy: RetentionPolicy) -> Result<RetentionReport> {
+        let journal_enabled = self.journal.is_some();
         let calls_conn = self.write_spans_conn.clone();
         let turns_conn = self.write_traces_conn.clone();
         let metrics_conn = self.write_metrics_conn.clone();
         let exchanges_conn = self.write_exchanges_conn.clone();
 
         tokio::task::spawn_blocking(move || {
+            {
+                let conn = calls_conn.lock()
+                    .map_err(|e| AppError::Storage(format!("failed to lock calls writer: {e}")))?;
+                if journal_enabled || crate::journal::owns_database(&conn)? {
+                    return Err(AppError::Config("automatic row retention is not supported for journal-owned datasets; manage the database and journal directory together".into()));
+                }
+            }
             let mut report = RetentionReport::default();
 
             if let Some(cutoff) = policy.spans_before {
@@ -106,14 +114,14 @@ impl DuckDbBackend {
 #[cfg(test)]
 mod tests {
     use crate::DuckDbBackend;
-    use std::net::IpAddr;
-    use std::time::{Duration, SystemTime};
     use h_llm::model::{ApiType, LlmCall};
     use h_llm::wire_apis as wa;
     use h_metrics::model::{LlmFinishMetric, LlmMetric};
     use h_storage::retention::RetentionPolicy;
     use h_storage::StorageBackend;
     use h_turn::{Trace, TraceStatus};
+    use std::net::IpAddr;
+    use std::time::{Duration, SystemTime};
 
     fn mk_call(id: &str, request_time_us: i64) -> LlmCall {
         LlmCall {

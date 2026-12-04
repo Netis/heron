@@ -123,6 +123,9 @@ path = "data/heron.duckdb"
 # read_pool_size = 1
 # Optional allocator housekeeping; omitted preserves DuckDB's default.
 # allocator_background_threads = true
+# Optional append-only payload/record journal with asynchronous metadata indexing.
+# Requires an on-disk path and storage.retention.enabled=false; defaults to false.
+# journal = false
 
 # ClickHouse backend (used only when backend = "clickhouse"). Talks to the
 # server over its HTTP interface (default port 8123). The target database is

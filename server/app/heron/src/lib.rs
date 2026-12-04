@@ -23,7 +23,14 @@ use h_storage_duckdb::DuckDbBackend;
 /// crate.
 pub fn create_backend(config: &StorageConfig) -> Result<Arc<dyn StorageBackend>> {
     match config.backend.as_str() {
-        "duckdb" => Ok(Arc::new(DuckDbBackend::open_configured(&config.duckdb)?)),
+        "duckdb" => {
+            if config.duckdb.journal && config.retention.enabled {
+                return Err(AppError::Config(
+                    "DuckDB journal mode requires storage.retention.enabled=false; manage the database and its journal directory together".into(),
+                ));
+            }
+            Ok(Arc::new(DuckDbBackend::open_configured(&config.duckdb)?))
+        }
         "clickhouse" => Ok(Arc::new(ClickHouseBackend::new(&config.clickhouse)?)),
         // Only the current spelling needs an arm: `AppConfig::load` normalizes
         // the pre-0.3 `"sglake"` before anything reaches here. A config built
@@ -47,6 +54,22 @@ mod tests {
         let mut config = StorageConfig::default();
         config.duckdb.path = ":memory:".to_string();
         assert!(create_backend(&config).is_ok());
+    }
+
+    #[test]
+    fn journal_rejects_automatic_row_retention() {
+        let mut config = StorageConfig::default();
+        config.duckdb.journal = true;
+        assert!(matches!(create_backend(&config), Err(AppError::Config(_))));
+    }
+
+    #[test]
+    fn journal_requires_an_on_disk_database() {
+        let mut config = StorageConfig::default();
+        config.duckdb.path = ":memory:".into();
+        config.duckdb.journal = true;
+        config.retention.enabled = false;
+        assert!(matches!(create_backend(&config), Err(AppError::Config(_))));
     }
 
     #[test]
