@@ -23,7 +23,7 @@ use h_storage_duckdb::DuckDbBackend;
 /// crate.
 pub fn create_backend(config: &StorageConfig) -> Result<Arc<dyn StorageBackend>> {
     match config.backend.as_str() {
-        "duckdb" => Ok(Arc::new(DuckDbBackend::open(&config.duckdb.path)?)),
+        "duckdb" => Ok(Arc::new(DuckDbBackend::open_configured(&config.duckdb)?)),
         "clickhouse" => Ok(Arc::new(ClickHouseBackend::new(&config.clickhouse)?)),
         // Only the current spelling needs an arm: `AppConfig::load` normalizes
         // the pre-0.3 `"sglake"` before anything reaches here. A config built

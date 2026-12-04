@@ -208,6 +208,40 @@ path = "data/heron.duckdb"
 The path is relative to the working directory. Parent directories are
 created automatically on first run.
 
+For constrained hosts, optional resource settings apply to the shared database
+instance and survive connection recovery:
+
+```toml
+[storage.duckdb]
+path = "data/heron.duckdb"
+threads = 1
+memory_limit_mb = 768
+read_pool_size = 1
+allocator_background_threads = true
+```
+
+`allocator_background_threads` enables DuckDB's own allocator housekeeping where
+supported. This can release unused resident pages after large writes without
+waiting for another task on the same allocator arena. It does not replace the
+memory budget or bound all allocations; the extra background work shares the
+process CPU limit. Omit it to retain DuckDB's default, or set it to `false` to
+explicitly disable it. Connection recovery preserves the configured value.
+
+Pairing maintenance requests a periodic checkpoint only after metadata updates
+or while retrying failed maintenance. Unchanged scans do not checkpoint unrelated
+body writes; shutdown still performs a final checkpoint. A checkpoint waits for
+current batches on all four writers, then pauses new batches until it completes.
+This avoids writer/checkpoint lock conflicts; it does not guarantee that a given
+memory budget can handle the load.
+
+Omitting these keys preserves DuckDB's automatic thread/memory sizing and the
+four-reader pool. The memory budget uses decimal MB and covers DuckDB-managed
+memory, not every allocation in Heron. An overly small budget can fail writes;
+monitor storage flush errors and capture drops. Set a process memory/CPU limit
+through the service manager as well, and tune pipeline queues and batch size for
+large bodies. CLI `-i` and `--pcap-file` replace pipeline definitions with defaults;
+to retain these queue settings, define the source in the config instead.
+
 ### ClickHouse-specific
 
 ```toml

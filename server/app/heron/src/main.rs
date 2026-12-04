@@ -9,10 +9,6 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::FmtSubscriber;
 
-use heron::create_backend;
-use heron::Pipeline;
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 use h_common::config::{
     config_search_paths, discover_config_path, AppConfig, CaptureSourceConfig, PipelineDef,
 };
@@ -20,11 +16,15 @@ use h_common::internal_metrics::{
     AggregateHistory, HistoryRecorder, Metric, MetricsReporter, MetricsSystem,
 };
 use h_llm::agent_classifier::ClassifierConfig;
+use heron::create_backend;
+use heron::Pipeline;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 mod cmd;
 
 const CAPTURE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const RETENTION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -307,16 +307,15 @@ async fn run_pipeline(cli: Cli) {
         config.pipelines.clone()
     };
 
-    let pcap_extract_roots: std::sync::Arc<Vec<h_pcap_extract::PipelineRoot>> =
-        std::sync::Arc::new(
-            effective_pipelines
-                .iter()
-                .map(|def| h_pcap_extract::PipelineRoot {
-                    name: def.name.clone(),
-                    dump_dir: std::path::PathBuf::from(&def.pcap_dump.dir),
-                })
-                .collect(),
-        );
+    let pcap_extract_roots: std::sync::Arc<Vec<h_pcap_extract::PipelineRoot>> = std::sync::Arc::new(
+        effective_pipelines
+            .iter()
+            .map(|def| h_pcap_extract::PipelineRoot {
+                name: def.name.clone(),
+                dump_dir: std::path::PathBuf::from(&def.pcap_dump.dir),
+            })
+            .collect(),
+    );
 
     // Validate no duplicate source_ids across all pipeline sources.
     {

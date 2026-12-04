@@ -7,6 +7,7 @@
 //! contain no `is_user_turn_start = Some(true)` call are discarded.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -23,11 +24,11 @@ const FINAL_ANSWER_PREVIEW_CHARS: usize = 500;
 const USER_INPUT_PREVIEW_CHARS: usize = 500;
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    let mut chars = s.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push('…');
     out
 }
 
@@ -66,9 +67,94 @@ pub enum TurnEvent {
     Completed(Trace),
 }
 
+/// Only metadata consumed by turn assembly. Raw bodies and headers remain on
+/// the independently owned storage call, rather than living until turn close.
+#[derive(Debug)]
+struct CallSummary {
+    source_id: String,
+    id: String,
+    wire_api: &'static str,
+    model: String,
+    request_time: i64,
+    response_time: Option<i64>,
+    complete_time: Option<i64>,
+    finish_reason: Option<String>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    client_ip: IpAddr,
+    server_ip: IpAddr,
+    has_process: bool,
+}
+
+#[derive(Debug)]
+struct AgentSummary {
+    agent_kind: &'static str,
+    session_id: String,
+    subagent_name: Option<String>,
+    is_user_turn_start: Option<bool>,
+    is_turn_terminal: bool,
+    /// Already bounded to the same Unicode previews persisted on Trace.
+    user_input: Option<String>,
+    assistant_text: Option<String>,
+    tool_surface: Option<ToolSurface>,
+    agent_topology: Option<AgentTopology>,
+    tool_call_count: u32,
+    suspicious_signals: Vec<SuspiciousSignal>,
+}
+
+#[derive(Debug)]
+struct TurnCall {
+    call: CallSummary,
+    agent: AgentSummary,
+}
+
+impl From<AgentCall> for TurnCall {
+    fn from(ic: AgentCall) -> Self {
+        let AgentCall { call, agent } = ic;
+        Self {
+            call: CallSummary {
+                source_id: call.source_id.clone(),
+                id: call.id.clone(),
+                wire_api: call.wire_api,
+                model: call.model.clone(),
+                request_time: call.request_time,
+                response_time: call.response_time,
+                complete_time: call.complete_time,
+                finish_reason: call.finish_reason.clone(),
+                input_tokens: call.input_tokens,
+                output_tokens: call.output_tokens,
+                cache_read_input_tokens: call.cache_read_input_tokens,
+                cache_creation_input_tokens: call.cache_creation_input_tokens,
+                client_ip: call.client_ip,
+                server_ip: call.server_ip,
+                has_process: call.process.is_some(),
+            },
+            agent: AgentSummary {
+                agent_kind: agent.agent_kind,
+                session_id: agent.session_id,
+                subagent_name: agent.subagent_name,
+                is_user_turn_start: agent.is_user_turn_start,
+                is_turn_terminal: agent.is_turn_terminal,
+                user_input: agent
+                    .user_input
+                    .map(|text| truncate_preview(&text, USER_INPUT_PREVIEW_CHARS)),
+                assistant_text: agent
+                    .assistant_text
+                    .map(|text| truncate_preview(&text, FINAL_ANSWER_PREVIEW_CHARS)),
+                tool_surface: agent.tool_surface,
+                agent_topology: agent.agent_topology,
+                tool_call_count: agent.tool_call_count,
+                suspicious_signals: agent.suspicious_signals,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BufferedCall {
-    ic: AgentCall,
+    ic: TurnCall,
     /// Wall-clock `Instant` at the moment ingest stored this call. Each
     /// terminal's grace is checked against its own arrival time **in
     /// wall-clock**, not event time — grace measures pipeline fan-in jitter,
@@ -229,7 +315,7 @@ impl TurnTracker {
             .entry(request_time)
             .or_default()
             .push(BufferedCall {
-                ic,
+                ic: ic.into(),
                 arrived_at_wall: now_wall,
                 is_terminal,
             });
@@ -280,10 +366,10 @@ impl TurnTracker {
         };
 
         // Partition: calls up to and including the first main-agent terminal.
-        let partition: Vec<&AgentCall> = {
+        let partition: Vec<&TurnCall> = {
             let mut sorted: Vec<&BufferedCall> = buf.pending.values().flatten().collect();
             sorted.sort_by_key(|bc| bc.ic.call.request_time);
-            let mut acc: Vec<&AgentCall> = Vec::with_capacity(sorted.len());
+            let mut acc: Vec<&TurnCall> = Vec::with_capacity(sorted.len());
             for bc in sorted {
                 acc.push(&bc.ic);
                 if bc.is_terminal {
@@ -674,7 +760,7 @@ fn finalize_session(
 /// AND not a sub-agent. The sub-agent guard prevents a sub-agent dispatch
 /// (whose body looks like a fresh user message) from satisfying a partition's
 /// "needs a main-agent user start" requirement on its own.
-fn main_agent_user_turn_start(ic: &AgentCall) -> bool {
+fn main_agent_user_turn_start(ic: &TurnCall) -> bool {
     ic.agent.subagent_name.is_none() && ic.agent.is_user_turn_start == Some(true)
 }
 
@@ -687,11 +773,11 @@ fn main_agent_user_turn_start(ic: &AgentCall) -> bool {
 /// must still be dropped even if the calls happen to carry a PID.
 fn partition_has_pid_attribution<'a, I>(calls: I) -> bool
 where
-    I: IntoIterator<Item = &'a AgentCall>,
+    I: IntoIterator<Item = &'a TurnCall>,
 {
     calls
         .into_iter()
-        .any(|ic| ic.agent.subagent_name.is_none() && ic.call.process.is_some())
+        .any(|ic| ic.agent.subagent_name.is_none() && ic.call.has_process)
 }
 
 /// Apply the discard rule and emit (or count-and-drop) one turn per drained
@@ -727,10 +813,8 @@ fn emit_or_discard(
     // `is_user_turn_start=Some(true)` *and* `subagent_name=Some(_)`; without
     // the sub-agent guard here those would slip through and produce phantom
     // "Incomplete with user_input=None" turns.
-    let refs: Vec<&AgentCall> = calls.iter().map(|bc| &bc.ic).collect();
-    let has_user_start = refs
-        .iter()
-        .any(|ic| main_agent_user_turn_start(ic));
+    let refs: Vec<&TurnCall> = calls.iter().map(|bc| &bc.ic).collect();
+    let has_user_start = refs.iter().any(|ic| main_agent_user_turn_start(ic));
     // PID fallback: when no main-agent user-turn-start survived into this
     // partition (typically because the eBPF source missed the turn's opening
     // call — the only call whose `messages[-1]` is user text rather than a
@@ -795,7 +879,7 @@ fn push_unique(list: &mut Vec<String>, value: String) {
 /// / EOF-flush with no terminal in the buffer, `final_*` stay `None` and
 /// status falls to `Incomplete`.
 fn build_turn(
-    calls: &[&AgentCall],
+    calls: &[&TurnCall],
     turn_id_override: Option<String>,
     status_override: Option<TraceStatus>,
 ) -> Trace {
@@ -862,10 +946,7 @@ fn build_turn(
         });
     let (user_input_preview, user_call_id) = match user_pick {
         Some(ic) => match ic.agent.user_input.as_deref() {
-            Some(text) => (
-                Some(truncate_preview(text, USER_INPUT_PREVIEW_CHARS)),
-                Some(ic.call.id.clone()),
-            ),
+            Some(text) => (Some(text.to_string()), Some(ic.call.id.clone())),
             None => (None, None),
         },
         None => (None, None),
@@ -875,7 +956,7 @@ fn build_turn(
     // Drives both `status` and `final_*`. `None` → turn is Incomplete (buffer
     // was drained via sweep/flush before a terminal landed). Same
     // sub-agent + protocol-terminal composition as in `ingest_at`.
-    let terminal: Option<&AgentCall> = calls
+    let terminal: Option<&TurnCall> = calls
         .iter()
         .rev()
         .find(|ic| ic.agent.subagent_name.is_none() && ic.agent.is_turn_terminal)
@@ -896,11 +977,7 @@ fn build_turn(
 
     let (final_answer_preview, final_call_id, final_finish_reason) = match terminal {
         Some(ic) => {
-            let preview = ic
-                .agent
-                .assistant_text
-                .as_deref()
-                .map(|t| truncate_preview(t, FINAL_ANSWER_PREVIEW_CHARS));
+            let preview = ic.agent.assistant_text.clone();
             (
                 preview,
                 Some(ic.call.id.clone()),
@@ -988,12 +1065,12 @@ fn build_turn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
-    use std::sync::Arc;
     use h_common::internal_metrics::MetricsSystem;
     use h_llm::agents;
     use h_llm::model::{AgentCall, AgentCallInfo, ApiType, LlmCall};
     use h_llm::wire_apis as wa;
+    use std::net::IpAddr;
+    use std::sync::Arc;
 
     fn test_metrics() -> MetricsWorker {
         let mut sys = MetricsSystem::new();
@@ -1188,6 +1265,215 @@ mod tests {
             .into_iter()
             .map(|TurnEvent::Completed(t)| t)
             .collect()
+    }
+
+    #[test]
+    fn ingest_releases_full_calls_and_preserves_turn_summary() {
+        // Keeping the incoming Arc in pending must fail this ownership contract:
+        // storage alone owns raw bodies/headers after the tracker ingests a call.
+        let registry = crate::model::new_active_trace_registry();
+        let mut tracker =
+            TurnTracker::with_registry(TrackerConfig::default(), test_metrics(), Some(registry));
+        let now = Instant::now();
+        for index in 0..2 {
+            let mut identified = crate::test_support::make_call(
+                if index == 0 { "opening" } else { "terminal" },
+                Some(if index == 0 {
+                    ToolSurface::Cli
+                } else {
+                    ToolSurface::Mcp
+                }),
+                2 + index,
+                &["odd-tool"],
+            );
+            let call = Arc::get_mut(&mut identified.call).unwrap();
+            call.source_id = "compact-source".into();
+            call.request_time = 1_000_000 + i64::from(index) * 1_000_000;
+            call.response_time = Some(call.request_time + 100_000);
+            call.complete_time = Some(call.request_time + 200_000);
+            call.model = if index == 0 {
+                "first-model"
+            } else {
+                "last-model"
+            }
+            .into();
+            call.finish_reason = Some(if index == 0 { "tool_use" } else { "end_turn" }.into());
+            call.input_tokens = Some(11 + index);
+            call.output_tokens = Some(3 + index);
+            call.cache_read_input_tokens = Some(5 + index);
+            call.cache_creation_input_tokens = Some(7 + index);
+            call.request_body = Some("q".repeat(1024 * 1024));
+            call.response_body = Some("r".repeat(1024 * 1024));
+            call.request_headers = vec![("x-large-request".into(), "h".repeat(64 * 1024))];
+            call.response_headers = vec![("x-large-response".into(), "j".repeat(64 * 1024))];
+            call.process = Some(h_common::process::ProcessInfo::new(42, "test-agent"));
+            identified.agent.session_id = "compact-session".into();
+            identified.agent.is_user_turn_start = Some(index == 0);
+            identified.agent.is_turn_terminal = index == 1;
+            identified.agent.user_input = Some(if index == 0 { "界" } else { "续" }.repeat(4096));
+            identified.agent.assistant_text =
+                Some(if index == 0 { "中" } else { "终" }.repeat(4096));
+            identified.agent.agent_topology = Some(if index == 0 {
+                AgentTopology::SingleAgent
+            } else {
+                AgentTopology::Orchestrator
+            });
+            identified.agent.suspicious_signals = vec![SuspiciousSignal::UnknownToolName {
+                name: "odd-tool".into(),
+            }];
+
+            let storage_call = identified.call.clone();
+            let full_call = Arc::downgrade(&storage_call);
+            assert!(tracker
+                .ingest_at(identified, now + Duration::from_millis(u64::from(index)))
+                .is_empty());
+            assert_eq!(
+                storage_call.request_body.as_ref().unwrap().len(),
+                1024 * 1024
+            );
+            assert!(storage_call
+                .request_body
+                .as_ref()
+                .unwrap()
+                .bytes()
+                .all(|b| b == b'q'));
+            assert_eq!(
+                storage_call.response_body.as_ref().unwrap().len(),
+                1024 * 1024
+            );
+            assert!(storage_call
+                .response_body
+                .as_ref()
+                .unwrap()
+                .bytes()
+                .all(|b| b == b'r'));
+            assert_eq!(storage_call.request_headers[0].1, "h".repeat(64 * 1024));
+            assert_eq!(storage_call.response_headers[0].1, "j".repeat(64 * 1024));
+            assert_eq!(storage_call.process.as_ref().unwrap().pid, 42);
+            drop(storage_call);
+            assert!(
+                full_call.upgrade().is_none(),
+                "turn pending must not retain the full call after storage releases it"
+            );
+        }
+
+        // Text retained for turn previews must be bounded too; full text remains
+        // on the independently owned storage call, never in this metadata buffer.
+        for buffered in tracker
+            .buffers
+            .values()
+            .flat_map(|b| b.pending.values().flatten())
+        {
+            assert!(
+                buffered
+                    .ic
+                    .agent
+                    .user_input
+                    .as_ref()
+                    .unwrap()
+                    .chars()
+                    .count()
+                    <= 501
+            );
+            assert!(
+                buffered
+                    .ic
+                    .agent
+                    .assistant_text
+                    .as_ref()
+                    .unwrap()
+                    .chars()
+                    .count()
+                    <= 501
+            );
+        }
+        let active = tracker.snapshot_active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].status, TraceStatus::InProgress);
+        assert_eq!(active[0].span_ids, ["opening", "terminal"]);
+        let active_id = active[0].turn_id.clone();
+        let turns = drain_completed(tracker.advance_time_at(
+            2_200_000,
+            "compact-source",
+            now + Duration::from_secs(2),
+        ));
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.turn_id, active_id);
+        assert_eq!(turn.status, TraceStatus::Complete);
+        assert_eq!(turn.source_id, "compact-source");
+        assert_eq!(turn.session_id, "compact-session");
+        assert_eq!(turn.wire_api, "anthropic");
+        assert_eq!(turn.agent_kind, "test");
+        assert_eq!(turn.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(turn.server_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(turn.start_time_us, 1_000_000);
+        assert_eq!(turn.end_time_us, 2_200_000);
+        assert_eq!(turn.duration_ms, 1200);
+        assert_eq!(turn.call_count, 2);
+        assert_eq!(turn.span_ids, ["opening", "terminal"]);
+        assert_eq!(turn.models_used, ["first-model", "last-model"]);
+        assert!(turn.subagents_used.is_empty());
+        assert_eq!(turn.total_input_tokens, 23);
+        assert_eq!(turn.total_output_tokens, 7);
+        assert_eq!(turn.total_cache_read_input_tokens, 11);
+        assert_eq!(turn.total_cache_creation_input_tokens, 15);
+        assert_eq!(turn.final_finish_reason.as_deref(), Some("end_turn"));
+        assert_eq!(turn.user_call_id.as_deref(), Some("opening"));
+        assert_eq!(turn.final_call_id.as_deref(), Some("terminal"));
+        assert_eq!(
+            turn.user_input_preview,
+            Some(format!("{}…", "界".repeat(500)))
+        );
+        assert_eq!(
+            turn.final_answer_preview,
+            Some(format!("{}…", "终".repeat(500)))
+        );
+        assert_eq!(turn.tool_surfaces, [ToolSurface::Mcp, ToolSurface::Cli]);
+        assert_eq!(turn.tool_call_total, 5);
+        assert_eq!(turn.agent_topology, Some(AgentTopology::Orchestrator));
+        assert_eq!(turn.suspicious_skills.len(), 1);
+        assert_eq!(turn.suspicious_skills[0].tool_name, "odd-tool");
+        assert_eq!(turn.suspicious_skills[0].reason, "unknown_tool_name");
+        assert!(tracker.snapshot_active().is_empty());
+        assert_eq!(tracker.active_count(), 0);
+    }
+
+    #[test]
+    fn compact_pending_preserves_pid_fallback_without_full_call_ownership() {
+        let mut tracker = mk_tracker_no_grace();
+        let mut identified = crate::test_support::make_call("pid-call", None, 0, &[]);
+        Arc::get_mut(&mut identified.call).unwrap().process =
+            Some(h_common::process::ProcessInfo::new(73, "test-agent"));
+        identified.agent.session_id = "pid-session".into();
+        identified.agent.user_input = Some("observed continuation".into());
+        let storage_call = identified.call.clone();
+        let full_call = Arc::downgrade(&storage_call);
+        assert!(tracker.ingest(identified).is_empty());
+        drop(storage_call);
+        assert!(
+            full_call.upgrade().is_none(),
+            "PID evidence must not retain the raw call"
+        );
+        let turns = drain_completed(tracker.flush_all());
+        assert_eq!(
+            turns.len(),
+            1,
+            "PID fallback must still keep a missed-opening turn"
+        );
+        assert_eq!(turns[0].status, TraceStatus::Incomplete);
+        assert_eq!(turns[0].span_ids, ["pid-call"]);
+        assert_eq!(
+            turns[0].user_input_preview.as_deref(),
+            Some("observed continuation")
+        );
+        assert_eq!(
+            tracker
+                .metrics
+                .counter(Metric::TurnKeptByPidAttribution)
+                .get(),
+            1
+        );
     }
 
     #[test]
@@ -1387,8 +1673,7 @@ mod tests {
     #[test]
     fn pid_attribution_keeps_turn_when_opening_call_missed() {
         let metrics = test_metrics();
-        let mut t =
-            TurnTracker::new(TrackerConfig::default(), metrics.clone());
+        let mut t = TurnTracker::new(TrackerConfig::default(), metrics.clone());
 
         // Two continuation calls (tool_result bodies → is_user_turn_start=false),
         // both carrying the same eBPF PID. The second closes the turn (end_turn).
@@ -1427,8 +1712,7 @@ mod tests {
         // fire — a partition with no user-start and no process attribution
         // is still discarded, exactly as before.
         let metrics = test_metrics();
-        let mut t =
-            TurnTracker::new(TrackerConfig::default(), metrics.clone());
+        let mut t = TurnTracker::new(TrackerConfig::default(), metrics.clone());
 
         let c1 = anthropic_continuation_call("S", 1_000_000, "tool_use", false);
         let c2 = anthropic_continuation_call("S", 2_000_000, "end_turn", false);
@@ -1446,10 +1730,7 @@ mod tests {
             0,
             "fallback must not fire without PID"
         );
-        assert_eq!(
-            metrics.counter(Metric::TurnDiscardedNoUserStart).get(),
-            1,
-        );
+        assert_eq!(metrics.counter(Metric::TurnDiscardedNoUserStart).get(), 1,);
     }
 
     #[test]
@@ -1603,7 +1884,7 @@ mod tests {
         let mut t = mk_tracker_no_grace();
         let mut c = codex_call("s1", "t1", "message", "completed");
         c.response_body = Some(
-            r#"{"output":[
+            r#"{"status":"completed","output":[
                 {"type":"reasoning","summary":[]},
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done."}]}
             ]}"#
@@ -1696,7 +1977,7 @@ mod tests {
         c2.request_time = 2_000_000;
         c2.complete_time = Some(2_500_000);
         c2.response_body = Some(
-            r#"{"output":[
+            r#"{"status":"completed","output":[
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done."}]}
             ]}"#
             .to_string(),

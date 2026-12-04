@@ -43,6 +43,7 @@ use std::sync::Arc;
 
 use tokio::sync::mpsc::{self, WeakSender};
 use tokio::task::{JoinHandle, JoinSet};
+use tokio_util::sync::CancellationToken;
 
 use h_capture::{RawPacket, RoutingSender};
 use h_common::config::{CaptureSourceConfig, PipelineDef};
@@ -71,6 +72,9 @@ pub struct StageTask {
     pub stage: &'static str,
     pub shard: Option<usize>,
     pub pipeline: Option<String>,
+    /// Housekeeping stop signal. Finite stages use `None`; housekeeping is
+    /// stopped only after every finite stage, including storage, has joined.
+    pub shutdown: Option<CancellationToken>,
 }
 
 impl fmt::Display for StageTask {
@@ -283,6 +287,7 @@ impl Pipeline {
                         stage: "dispatcher",
                         shard: if dispatcher_count > 1 { Some(i) } else { None },
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     handle,
                 ));
@@ -300,6 +305,7 @@ impl Pipeline {
                         stage: "protocol",
                         shard: Some(j),
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     h,
                 ));
@@ -323,6 +329,7 @@ impl Pipeline {
                         stage: "joiner",
                         shard: Some(j),
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     h,
                 ));
@@ -350,6 +357,7 @@ impl Pipeline {
                         stage: "llm",
                         shard: Some(j),
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     h,
                 ));
@@ -373,6 +381,7 @@ impl Pipeline {
                         stage: "turn",
                         shard: Some(j),
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     h,
                 ));
@@ -394,6 +403,7 @@ impl Pipeline {
                         stage: "metrics",
                         shard: Some(j),
                         pipeline: Some(name.clone()),
+                        shutdown: None,
                     },
                     h,
                 ));
@@ -523,22 +533,25 @@ impl Pipeline {
                 stage: "storage_sink",
                 shard: None,
                 pipeline: None,
+                shutdown: None,
             },
             sink_handle,
         ));
 
-        // Pair-detection sweeper — scans recently-finalized turns for
-        // llmproxy duplicates (real haproxy hops + multi-interface
-        // double-capture) and folds them by writing pair annotations
-        // back to `agent_turns.metadata`. Runs forever, owns its own
-        // Arc<dyn StorageBackend>.
-        let pair_sweeper_handle =
-            h_storage::spawn_pair_sweeper(h_storage::PairSweeperConfig::default(), storage);
+        // Pair-detection sweeper — folds duplicate turns. The supervisor
+        // requests a final sweep only after the storage sink has drained.
+        let pair_sweeper_shutdown = CancellationToken::new();
+        let pair_sweeper_handle = h_storage::spawn_pair_sweeper_with_shutdown(
+            h_storage::PairSweeperConfig::default(),
+            storage,
+            pair_sweeper_shutdown.clone(),
+        );
         stage_handles.push((
             StageTask {
                 stage: "pair_sweeper",
                 shard: None,
                 pipeline: None,
+                shutdown: Some(pair_sweeper_shutdown),
             },
             pair_sweeper_handle,
         ));
@@ -561,21 +574,59 @@ impl Pipeline {
         handles: Vec<(StageTask, JoinHandle<()>)>,
     ) -> Option<(StageTask, tokio::task::JoinError)> {
         let mut set: JoinSet<(StageTask, Result<(), tokio::task::JoinError>)> = JoinSet::new();
-        for (label, h) in handles {
-            set.spawn(async move {
-                let res = h.await;
-                (label, res)
-            });
+        // Housekeeping has no EOF. Explicit stop signals keep its lifecycle
+        // independent of display labels and let in-flight work finish.
+        let mut finite = handles
+            .iter()
+            .filter(|(label, _)| label.shutdown.is_none())
+            .count();
+        let shutdowns: Vec<_> = handles
+            .iter()
+            .filter_map(|(label, _)| label.shutdown.clone())
+            .collect();
+        let mut aborts = Vec::with_capacity(handles.len());
+        for (label, handle) in handles {
+            aborts.push(handle.abort_handle());
+            let handle = tokio_util::task::AbortOnDropHandle::new(handle);
+            set.spawn(async move { (label, handle.await) });
         }
-        while let Some(joined) = set.join_next().await {
-            // The outer join never panics (its body just awaits another
-            // handle); unwrap is safe.
-            let (label, res) = joined.expect("supervise wrapper task joined cleanly");
-            if let Err(e) = res {
-                return Some((label, e));
+        let mut failure = None;
+        while finite > 0 {
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            let (label, result) = joined.expect("supervise wrapper task joined cleanly");
+            if let Err(error) = result {
+                failure = Some((label, error));
+                break;
+            }
+            if label.shutdown.is_none() {
+                finite -= 1;
             }
         }
-        None
+        if failure.is_some() {
+            for handle in &aborts {
+                handle.abort();
+            }
+        } else {
+            // All finite stages have actually joined, including the sink's
+            // final flush. Housekeeping can now see every persisted turn.
+            for shutdown in shutdowns {
+                shutdown.cancel();
+            }
+        }
+        while let Some(joined) = set.join_next().await {
+            let (label, result) = joined.expect("supervise wrapper task joined cleanly");
+            if let Err(error) = result {
+                if failure.is_none() {
+                    failure = Some((label, error));
+                    for handle in &aborts {
+                        handle.abort();
+                    }
+                }
+            }
+        }
+        failure
     }
 }
 
@@ -591,4 +642,199 @@ fn make_shard_channels<T>(
         rxs.push(rx);
     }
     (txs, rxs)
+}
+
+#[cfg(test)]
+mod drain_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+    use tokio::sync::Notify;
+    use tokio_util::task::AbortOnDropHandle;
+
+    #[tokio::test]
+    async fn supervisor_does_not_abort_housekeeping_between_member_writes() {
+        let members_written = Arc::new(AtomicUsize::new(0));
+        let first_written = Arc::new(Notify::new());
+        let release_second = Arc::new(Notify::new());
+        let shutdown = CancellationToken::new();
+        let sweeper = tokio::spawn({
+            let members_written = members_written.clone();
+            let first_written = first_written.clone();
+            let release_second = release_second.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                members_written.store(1, Ordering::SeqCst);
+                first_written.notify_one();
+                release_second.notified().await;
+                members_written.store(2, Ordering::SeqCst);
+                shutdown.cancelled().await;
+            }
+        });
+        first_written.notified().await;
+        let finite = tokio::spawn(async {});
+        let mut supervised = AbortOnDropHandle::new(tokio::spawn(Pipeline::supervise(vec![
+            (
+                StageTask {
+                    stage: "storage_sink",
+                    shard: None,
+                    pipeline: None,
+                    shutdown: None,
+                },
+                finite,
+            ),
+            (
+                StageTask {
+                    stage: "maintenance",
+                    shard: None,
+                    pipeline: None,
+                    shutdown: Some(shutdown),
+                },
+                sweeper,
+            ),
+        ])));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut supervised)
+                .await
+                .is_err(),
+            "finite EOF must wait for the in-flight housekeeping batch"
+        );
+        release_second.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(1), supervised)
+            .await
+            .expect("housekeeping must drain")
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            members_written.load(Ordering::SeqCst),
+            2,
+            "shutdown must preserve both members of the pair"
+        );
+    }
+
+    #[tokio::test]
+    async fn supervisor_joins_storage_before_waiting_for_final_housekeeping() {
+        let storage_release = Arc::new(Notify::new());
+        let storage_drained = Arc::new(AtomicBool::new(false));
+        let final_release = Arc::new(Notify::new());
+        let final_completed = Arc::new(AtomicBool::new(false));
+        let shutdown = CancellationToken::new();
+        let storage = tokio::spawn({
+            let storage_release = storage_release.clone();
+            let storage_drained = storage_drained.clone();
+            async move {
+                storage_release.notified().await;
+                storage_drained.store(true, Ordering::SeqCst);
+            }
+        });
+        let sweeper = tokio::spawn({
+            let final_release = final_release.clone();
+            let final_completed = final_completed.clone();
+            let storage_drained = storage_drained.clone();
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.cancelled().await;
+                assert!(
+                    storage_drained.load(Ordering::SeqCst),
+                    "housekeeping stop must follow storage join"
+                );
+                final_release.notified().await;
+                final_completed.store(true, Ordering::SeqCst);
+            }
+        });
+        let mut supervised = AbortOnDropHandle::new(tokio::spawn(Pipeline::supervise(vec![
+            (
+                StageTask {
+                    stage: "llm",
+                    shard: None,
+                    pipeline: None,
+                    shutdown: None,
+                },
+                tokio::spawn(async {}),
+            ),
+            (
+                StageTask {
+                    stage: "storage_sink",
+                    shard: None,
+                    pipeline: None,
+                    shutdown: None,
+                },
+                storage,
+            ),
+            (
+                StageTask {
+                    stage: "pair_sweeper",
+                    shard: None,
+                    pipeline: None,
+                    shutdown: Some(shutdown.clone()),
+                },
+                sweeper,
+            ),
+        ])));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut supervised)
+                .await
+                .is_err(),
+            "upstream EOF must not bypass the storage sink join"
+        );
+        assert!(!storage_drained.load(Ordering::SeqCst));
+        assert!(!shutdown.is_cancelled(), "stop must wait for storage join");
+        storage_release.notify_one();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut supervised)
+                .await
+                .is_err(),
+            "storage EOF must still wait for final housekeeping"
+        );
+        assert!(storage_drained.load(Ordering::SeqCst));
+        final_release.notify_one();
+        assert!(tokio::time::timeout(Duration::from_secs(1), supervised)
+            .await
+            .expect("final housekeeping must finish")
+            .unwrap()
+            .is_none());
+        assert!(final_completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn supervisor_reports_final_housekeeping_failure() {
+        let shutdown = CancellationToken::new();
+        let sweeper = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.cancelled().await;
+                panic!("final maintenance failed");
+            }
+        });
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            Pipeline::supervise(vec![
+                (
+                    StageTask {
+                        stage: "storage_sink",
+                        shard: None,
+                        pipeline: None,
+                        shutdown: None,
+                    },
+                    tokio::spawn(async {}),
+                ),
+                (
+                    StageTask {
+                        stage: "maintenance",
+                        shard: None,
+                        pipeline: None,
+                        shutdown: Some(shutdown),
+                    },
+                    sweeper,
+                ),
+            ]),
+        )
+        .await
+        .expect("failed housekeeping must terminate supervision");
+        let (label, error) = result.expect("final maintenance failure must be returned");
+        assert_eq!(label.stage, "maintenance");
+        assert!(error.is_panic());
+    }
 }

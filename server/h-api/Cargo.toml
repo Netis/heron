@@ -20,6 +20,12 @@ tracing.workspace = true
 tower-http.workspace = true
 chrono = { workspace = true }
 
+[features]
+# Keep standalone API tests self-contained; workspace --no-default-features
+# can use a matching system DuckDB library instead.
+default = ["bundled-duckdb"]
+bundled-duckdb = ["h-storage-duckdb/bundled-duckdb"]
+
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"

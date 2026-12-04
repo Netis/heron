@@ -140,7 +140,15 @@ pub fn spawn_protocol_stage(
             let reason = 'main: loop {
                 let input = match wrx.recv().await {
                     Some(x) => x,
-                    None => break 'main "upstream_eof",
+                    None => {
+                        for event in worker.finish() {
+                            if event_tx.send(event).await.is_err() {
+                                break 'main "downstream_closed";
+                            }
+                        }
+                        flow_gauge.store(0, Ordering::Relaxed);
+                        break 'main "upstream_eof";
+                    }
                 };
                 for event in worker.process(input) {
                     if event_tx.send(event).await.is_err() {

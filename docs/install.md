@@ -91,6 +91,24 @@ console gets embedded in the binary.
 > Prefer `just build all`, which does both for you. The same applies when
 > you rebuild to deploy an upgrade — re-run with `--features console`.
 
+### Linking a prebuilt DuckDB library
+
+Default builds include DuckDB and its JSON support. To avoid compiling the
+bundled C++ engine on a constrained build host, supply a prebuilt library matching
+the DuckDB version required by the locked `libduckdb-sys` crate, and disable the
+`bundled-duckdb` default feature:
+
+```bash
+# Run in server/ after building console/dist/.
+CARGO_BUILD_JOBS=1 DUCKDB_LIB_DIR=/path/to/matching-duckdb \
+  cargo build --locked -p heron --no-default-features --features console
+LD_LIBRARY_PATH=/path/to/matching-duckdb ./target/debug/heron --config config.toml
+```
+
+This produces a dynamically linked binary: keep the matching library available
+at runtime. Default standalone backend/API tests continue to use bundled DuckDB;
+workspace builds may also opt out with `--workspace --no-default-features`.
+
 ### eBPF on-host TLS capture (experimental, Linux)
 
 The [eBPF source](configure.md#ebpf--on-host-tls-capture-linux-experimental)

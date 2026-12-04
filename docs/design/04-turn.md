@@ -27,6 +27,12 @@ This design is implemented by the `ts-turn` crate (see `server/ts-turn/`).
   expiry the buffer is partitioned at each terminal and one `AgentTurn` is
   emitted per partition. This tolerates arbitrary intra-shard arrival order
   (fan-in jitter, multi-connection sessions, parallel sub-agents).
+- **Buffered ownership:** the turn tracker converts each incoming agent call to
+  a private metadata summary. It retains the call id, timing, token counts,
+  classification, process-attribution presence, and at most 500 Unicode
+  characters plus an ellipsis for each preview. Full request/response bodies
+  and headers remain on the independent storage path; pending turns do not
+  keep the original `Arc<LlmCall>` alive after ingestion.
 - Turn boundaries: profile-defined terminal predicate (`is_turn_terminal` /
   definitive `finish_reason`) OR idle timeout (default 600 s, packet-time
   driven). Partitions without `is_user_turn_start = Some(true)` are dropped

@@ -114,9 +114,10 @@ struct BodyReader {
     decoded_body: BytesMut,
     /// When true, the reader still emits each `ChunkDecoded` so callers (the
     /// SSE parser) can consume chunks incrementally, but stops accumulating
-    /// them into `decoded_body` and returns empty bytes from `Complete` and
-    /// `finish`. Used for SSE responses whose raw body is never read by any
-    /// downstream stage (LlmProcessor rebuilds response_body from SSE events).
+    /// them into `decoded_body`. `Complete` and `finish` return only trailing
+    /// bytes that were not emitted incrementally. Used for SSE responses whose
+    /// raw body is never read by any downstream stage (LlmProcessor rebuilds
+    /// response_body from SSE events).
     skip_accumulation: bool,
     /// `Content-Encoding` decompressor. `None` for the common uncompressed case,
     /// where the body passes through byte-for-byte unchanged.
@@ -264,12 +265,12 @@ impl BodyReader {
                             let _ = buf.split_to(total);
                             // Flush any decompressor remainder into the body.
                             let tail = self.flush_decompressor();
-                            if !self.skip_accumulation && !tail.is_empty() {
-                                self.decoded_body.extend_from_slice(&tail);
-                            }
                             let body = if self.skip_accumulation {
-                                Bytes::new()
+                                // Previously streamed bytes are not retained;
+                                // only this unsent decoder tail is returned.
+                                tail
                             } else {
+                                self.decoded_body.extend_from_slice(&tail);
                                 self.decoded_body.split().freeze()
                             };
                             return ReadResult::Complete(body);
@@ -297,46 +298,45 @@ impl BodyReader {
         ReadResult::ChunkDecoded(chunk_data)
     }
 
-    /// Flush remaining data as body on connection close.
+    /// Flush remaining payload on connection close. For streaming SSE this
+    /// returns only bytes not previously emitted through `ChunkDecoded`.
     fn finish(&mut self, buf: &mut BytesMut) -> Bytes {
-        match self.framing {
-            BodyFraming::NoBody => Bytes::new(),
-            BodyFraming::ContentLength(_) => {
-                let raw = buf.split();
-                if self.skip_accumulation {
-                    Bytes::new()
+        let raw = match self.framing {
+            BodyFraming::NoBody => return Bytes::new(),
+            BodyFraming::ContentLength(_) | BodyFraming::CloseDelimited => buf.split(),
+            BodyFraming::Chunked => {
+                // `read` already consumed all complete chunks. At EOF the
+                // remaining chunk may lack payload bytes or its trailing CRLF;
+                // decode only the captured payload, never size/trailer lines.
+                let mut remaining = buf.split();
+                if let Some(line_end) = find_crlf(&remaining) {
+                    let size = std::str::from_utf8(&remaining[..line_end])
+                        .ok()
+                        .and_then(|line| line.split(';').next())
+                        .and_then(|size| usize::from_str_radix(size.trim(), 16).ok());
+                    if let Some(size) = size {
+                        let _ = remaining.split_to(line_end + 2);
+                        remaining.truncate(remaining.len().min(size));
+                        remaining
+                    } else {
+                        BytesMut::new()
+                    }
                 } else {
-                    let mut body = self.decode_payload(&raw).to_vec();
-                    body.extend_from_slice(&self.flush_decompressor());
-                    Bytes::from(body)
+                    BytesMut::new()
                 }
             }
-            BodyFraming::Chunked | BodyFraming::CloseDelimited => {
-                if self.skip_accumulation {
-                    buf.clear();
-                    Bytes::new()
-                } else {
-                    if !buf.is_empty() {
-                        let raw = buf.split();
-                        let data = self.decode_payload(&raw);
-                        self.decoded_body.extend_from_slice(&data);
-                    }
-                    let tail = self.flush_decompressor();
-                    if !tail.is_empty() {
-                        self.decoded_body.extend_from_slice(&tail);
-                    }
-                    self.decoded_body.split().freeze()
-                }
-            }
+        };
+        let data = self.decode_payload(&raw);
+        let tail = self.flush_decompressor();
+        if self.skip_accumulation {
+            let mut pending = BytesMut::from(&data[..]);
+            pending.extend_from_slice(&tail);
+            pending.freeze()
+        } else {
+            self.decoded_body.extend_from_slice(&data);
+            self.decoded_body.extend_from_slice(&tail);
+            self.decoded_body.split().freeze()
         }
-    }
-
-    /// Whether body data was fed incrementally via `ChunkDecoded`.
-    fn was_incremental(&self) -> bool {
-        matches!(
-            self.framing,
-            BodyFraming::Chunked | BodyFraming::CloseDelimited
-        )
     }
 
     fn is_no_body(&self) -> bool {
@@ -344,23 +344,29 @@ impl BodyReader {
     }
 }
 
-/// Parses SSE events from a stream of text data.
+/// Parses SSE events from a byte stream. UTF-8 code points may cross input chunks.
 struct SseParser {
-    residual: String,
+    residual: BytesMut,
+    /// A CR already ended the preceding line; swallow a following LF, even
+    /// when the CRLF pair spans input chunks.
+    skip_lf: bool,
 }
 
 impl SseParser {
     fn new() -> Self {
         Self {
-            residual: String::new(),
+            residual: BytesMut::new(),
+            skip_lf: false,
         }
     }
 
     fn reset(&mut self) {
         self.residual.clear();
+        self.skip_lf = false;
     }
 
-    /// Feed a chunk of text. Complete SSE events are emitted to `output`.
+    /// Text convenience wrapper for existing parser tests.
+    #[cfg(test)]
     fn push(
         &mut self,
         text: &str,
@@ -370,25 +376,73 @@ impl SseParser {
         timestamp: i64,
         output: &mut Vec<HttpParseEvent>,
     ) {
-        self.residual.push_str(text);
+        self.push_bytes(
+            text.as_bytes(),
+            flow_key,
+            client_addr,
+            server_addr,
+            timestamp,
+            output,
+        );
+    }
 
-        loop {
-            // SSE events are separated by blank lines.
-            let (sep_pos, skip) = if let Some(pos) = self.residual.find("\r\n\r\n") {
-                (pos, 4)
-            } else if let Some(pos) = self.residual.find("\n\n") {
-                (pos, 2)
-            } else {
-                break;
+    /// Buffer bytes until a complete SSE frame can be decoded independently.
+    fn push_bytes(
+        &mut self,
+        bytes: &[u8],
+        flow_key: &FlowKey,
+        client_addr: (IpAddr, u16),
+        server_addr: (IpAddr, u16),
+        timestamp: i64,
+        output: &mut Vec<HttpParseEvent>,
+    ) {
+        // Normalize line endings while scanning only the newly arrived bytes.
+        // A frame stays bytes until an empty line ends it, so split UTF-8 code
+        // points and invalid frames retain the same independent handling.
+        let mut start = 0;
+        for (pos, &byte) in bytes.iter().enumerate() {
+            if self.skip_lf {
+                self.skip_lf = false;
+                if byte == b'\n' {
+                    start = pos + 1;
+                    continue;
+                }
+            }
+            if byte != b'\r' && byte != b'\n' {
+                continue;
+            }
+            self.residual.extend_from_slice(&bytes[start..pos]);
+            start = pos + 1;
+            self.skip_lf = byte == b'\r';
+            if !self.residual.is_empty() && self.residual.last() != Some(&b'\n') {
+                self.residual.extend_from_slice(b"\n");
+                continue;
+            }
+            let frame = self.residual.split();
+            let Some(text) = Self::decode_frame(&frame) else {
+                continue;
             };
-
-            let event_text = self.residual[..sep_pos].to_string();
-            self.residual = self.residual[sep_pos + skip..].to_string();
-
             if let Some(evt) =
-                Self::parse_event(&event_text, flow_key, client_addr, server_addr, timestamp)
+                Self::parse_event(text, flow_key, client_addr, server_addr, timestamp)
             {
                 output.push(evt);
+            }
+        }
+        self.residual.extend_from_slice(&bytes[start..]);
+    }
+
+    fn decode_frame(bytes: &[u8]) -> Option<&str> {
+        match std::str::from_utf8(bytes) {
+            Ok(text) => Some(text),
+            Err(error) => {
+                // Report encoding loss without logging captured payloads. Only
+                // this frame is discarded; subsequent frames remain parseable.
+                tracing::warn!(
+                    frame_bytes = bytes.len(),
+                    valid_up_to = error.valid_up_to(),
+                    "discarding SSE frame with invalid UTF-8"
+                );
+                None
             }
         }
     }
@@ -403,7 +457,11 @@ impl SseParser {
         output: &mut Vec<HttpParseEvent>,
     ) {
         let residual = std::mem::take(&mut self.residual);
-        let trimmed = residual.trim();
+        self.skip_lf = false;
+        let Some(text) = Self::decode_frame(&residual) else {
+            return;
+        };
+        let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
@@ -559,6 +617,9 @@ impl HttpParser {
                                 timestamp_us: self.pending_req_timestamp,
                                 process: None,
                             }));
+                            // A split-out chunked body owns its allocation now;
+                            // do not keep the empty reader view alive while idle.
+                            self.body_reader = BodyReader::new();
                             self.state = ParserState::WaitingForResponse;
                             break;
                         }
@@ -607,33 +668,27 @@ impl HttpParser {
                     match self.body_reader.read(server_buf) {
                         ReadResult::ChunkDecoded(chunk) => {
                             if self.pending_resp_is_sse {
-                                if let Ok(text) = std::str::from_utf8(&chunk) {
-                                    self.sse_parser.push(
-                                        text,
-                                        flow_key,
-                                        client_addr,
-                                        server_addr,
-                                        server_last_ts,
-                                        output,
-                                    );
-                                }
+                                self.sse_parser.push_bytes(
+                                    &chunk,
+                                    flow_key,
+                                    client_addr,
+                                    server_addr,
+                                    server_last_ts,
+                                    output,
+                                );
                             }
                             continue;
                         }
                         ReadResult::Complete(body) => {
                             if self.pending_resp_is_sse {
-                                if !self.body_reader.was_incremental() {
-                                    if let Ok(text) = std::str::from_utf8(&body) {
-                                        self.sse_parser.push(
-                                            text,
-                                            flow_key,
-                                            client_addr,
-                                            server_addr,
-                                            server_last_ts,
-                                            output,
-                                        );
-                                    }
-                                }
+                                self.sse_parser.push_bytes(
+                                    &body,
+                                    flow_key,
+                                    client_addr,
+                                    server_addr,
+                                    server_last_ts,
+                                    output,
+                                );
                                 self.sse_parser.flush(
                                     flow_key,
                                     client_addr,
@@ -663,6 +718,7 @@ impl HttpParser {
                                 complete_timestamp_us: server_last_ts,
                                 process: None,
                             }));
+                            self.body_reader = BodyReader::new();
                             self.state = ParserState::WaitingForRequest;
                             break;
                         }
@@ -690,18 +746,14 @@ impl HttpParser {
         }
         let body = self.body_reader.finish(server_buf);
         if self.pending_resp_is_sse {
-            if !self.body_reader.was_incremental() {
-                if let Ok(text) = std::str::from_utf8(&body) {
-                    self.sse_parser.push(
-                        text,
-                        flow_key,
-                        client_addr,
-                        server_addr,
-                        server_last_ts,
-                        output,
-                    );
-                }
-            }
+            self.sse_parser.push_bytes(
+                &body,
+                flow_key,
+                client_addr,
+                server_addr,
+                server_last_ts,
+                output,
+            );
             self.sse_parser
                 .flush(flow_key, client_addr, server_addr, server_last_ts, output);
         }
@@ -722,6 +774,7 @@ impl HttpParser {
             complete_timestamp_us: server_last_ts,
             process: None,
         }));
+        self.body_reader = BodyReader::new();
         self.state = ParserState::WaitingForRequest;
     }
 
@@ -846,6 +899,293 @@ mod tests {
         let ca = ("127.0.0.1".parse().unwrap(), 1000);
         let sa = ("127.0.0.1".parse().unwrap(), 8080);
         (fk, ca, sa)
+    }
+
+    fn parse_sse_fragments(fragments: &[&[u8]], chunked: bool) -> Vec<HttpParseEvent> {
+        let (fk, ca, sa) = test_flow();
+        let mut parser = HttpParser::new();
+        let mut client_buf = BytesMut::from("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        let mut server_buf =
+            BytesMut::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n");
+        if chunked {
+            server_buf.extend_from_slice(b"Transfer-Encoding: chunked\r\n");
+        }
+        server_buf.extend_from_slice(b"\r\n");
+        let mut output = Vec::new();
+        for fragment in fragments {
+            if chunked {
+                server_buf.extend_from_slice(format!("{:x}\r\n", fragment.len()).as_bytes());
+            }
+            server_buf.extend_from_slice(fragment);
+            if chunked {
+                server_buf.extend_from_slice(b"\r\n");
+            }
+            assert_eq!(
+                parser.parse(
+                    &mut client_buf,
+                    &mut server_buf,
+                    &fk,
+                    ca,
+                    sa,
+                    0,
+                    1,
+                    2,
+                    &mut output
+                ),
+                ParseResult::Ok,
+            );
+        }
+        if chunked {
+            server_buf.extend_from_slice(b"0\r\n\r\n");
+            assert_eq!(
+                parser.parse(
+                    &mut client_buf,
+                    &mut server_buf,
+                    &fk,
+                    ca,
+                    sa,
+                    0,
+                    1,
+                    2,
+                    &mut output
+                ),
+                ParseResult::Ok,
+            );
+        } else {
+            parser.finish_response(&mut server_buf, &fk, ca, sa, 2, &mut output);
+        }
+        output
+    }
+
+    fn sse_fields(output: &[HttpParseEvent]) -> Vec<(&str, &str)> {
+        output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::SseEvent(event) => {
+                    Some((event.event_type.as_str(), event.data.as_str()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn test_completed_chunked_messages_release_reader_allocation() {
+        let (fk, ca, sa) = test_flow();
+        let body_len = 2 * 1024 * 1024 + 17;
+        for request_body in [true, false] {
+            let mut parser = HttpParser::new();
+            let mut chunked = BytesMut::from(if request_body {
+                "POST /large HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n"
+            } else {
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+            });
+            chunked.extend_from_slice(format!("{body_len:x}\r\n").as_bytes());
+            chunked.resize(chunked.len() + body_len, b'x');
+            chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+            let (mut client_buf, mut server_buf) = if request_body {
+                (chunked, BytesMut::new())
+            } else {
+                (BytesMut::from("GET /large HTTP/1.1\r\n\r\n"), chunked)
+            };
+            let mut output = Vec::new();
+            assert_eq!(
+                parser.parse(
+                    &mut client_buf,
+                    &mut server_buf,
+                    &fk,
+                    ca,
+                    sa,
+                    0,
+                    1,
+                    2,
+                    &mut output
+                ),
+                ParseResult::Ok
+            );
+            let body = output
+                .iter()
+                .find_map(|event| match event {
+                    HttpParseEvent::HttpRequest(request) if request_body => Some(&request.body),
+                    HttpParseEvent::HttpResponse(response) if !request_body => Some(&response.body),
+                    _ => None,
+                })
+                .expect("complete message body handed downstream");
+            assert_eq!(body.len(), body_len);
+            assert!(body.iter().all(|&byte| byte == b'x'));
+            drop(output);
+            assert!(parser.body_reader.decoded_body.is_empty());
+            assert!(!parser.body_reader.decoded_body.try_reclaim(body_len), "completed chunked message leaves a body-sized allocation in reader: request_body={request_body}");
+        }
+    }
+
+    #[test]
+    fn test_sse_utf8_survives_every_http_chunk_and_tcp_split() {
+        for newline in ["\n", "\r\n"] {
+            let body = format!(
+                "event: delta{newline}data: 中文🙂{newline}data: second{newline}{newline}event: done{newline}data: [DONE]{newline}{newline}"
+            );
+            for chunked in [false, true] {
+                for split in 1..body.len() {
+                    let output = parse_sse_fragments(
+                        &[&body.as_bytes()[..split], &body.as_bytes()[split..]],
+                        chunked,
+                    );
+                    assert_eq!(
+                        sse_fields(&output),
+                        vec![("delta", "中文🙂\nsecond"), ("done", "[DONE]")],
+                        "split={split}, chunked={chunked}, newline={newline:?}",
+                    );
+                    assert_eq!(
+                        output
+                            .iter()
+                            .filter(|e| matches!(e, HttpParseEvent::HttpResponse(_)))
+                            .count(),
+                        1
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sse_invalid_utf8_drops_only_bad_frame_then_recovers() {
+        let body = b"data: before\n\ndata: \xff\n\ndata: after\n\n";
+        for chunked in [false, true] {
+            let output = parse_sse_fragments(&[body], chunked);
+            assert_eq!(sse_fields(&output), vec![("", "before"), ("", "after")]);
+            let output = parse_sse_fragments(&[b"data: \xff", b"\n\ndata: recovered\n\n"], chunked);
+            assert_eq!(sse_fields(&output), vec![("", "recovered")]);
+        }
+    }
+
+    #[test]
+    fn test_sse_mixed_newlines_preserve_frame_order() {
+        let output = parse_sse_fragments(&[b"data: first\n\ndata: second\r\n\r\n"], true);
+        assert_eq!(sse_fields(&output), vec![("", "first"), ("", "second")]);
+    }
+
+    #[test]
+    fn test_sse_all_line_endings_bytewise_preserve_frames() {
+        let (fk, ca, sa) = test_flow();
+        // Every supported line ending, including different endings for the
+        // data line and the empty line. CR followed by LF is one CRLF ending.
+        for line_end in ["\r", "\n", "\r\n"] {
+            for boundary in [
+                "\r\r", "\n\n", "\r\n\r\n", "\n\r\n", "\r\n\n", "\n\r", "\r\n\r",
+            ] {
+                let body = format!("event: delta{line_end}data: 中文🙂{line_end}data: second{boundary}data: two{boundary}");
+                for bytewise in [false, true] {
+                    let mut parser = SseParser::new();
+                    let mut output = Vec::new();
+                    let width = if bytewise { 1 } else { body.len() };
+                    for bytes in body.as_bytes().chunks(width) {
+                        parser.push_bytes(bytes, &fk, ca, sa, 7, &mut output);
+                    }
+                    // Complete frames must be visible before connection EOF.
+                    assert_eq!(
+                        sse_fields(&output),
+                        vec![("delta", "中文🙂\nsecond"), ("", "two")],
+                        "line_end={line_end:?}, boundary={boundary:?}, bytewise={bytewise}"
+                    );
+                    parser.flush(&fk, ca, sa, 8, &mut output);
+                    assert_eq!(output.len(), 2, "flush cannot duplicate a CRLF-split event");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_sse_content_length_eof_recovers_received_frames() {
+        let (fk, ca, sa) = test_flow();
+        let mut parser = HttpParser::new();
+        let mut client_buf = BytesMut::from("GET /stream HTTP/1.1\r\n\r\n");
+        let mut server_buf = BytesMut::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 200\r\n\r\ndata: first\n\ndata: 中文🙂\n\n");
+        let mut output = Vec::new();
+        assert_eq!(
+            parser.parse(
+                &mut client_buf,
+                &mut server_buf,
+                &fk,
+                ca,
+                sa,
+                0,
+                1,
+                2,
+                &mut output
+            ),
+            ParseResult::Ok
+        );
+        // FIN and capture EOF both use finish_response while Content-Length
+        // remains unmet. Only actually received frames may be recovered.
+        parser.finish_response(&mut server_buf, &fk, ca, sa, 2, &mut output);
+        assert_eq!(sse_fields(&output), vec![("", "first"), ("", "中文🙂")]);
+        let responses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert!(responses[0].body.is_empty());
+        assert!(server_buf.is_empty());
+        let event_count = output.len();
+        parser.finish_response(&mut server_buf, &fk, ca, sa, 3, &mut output);
+        assert_eq!(output.len(), event_count);
+    }
+
+    #[test]
+    fn test_sse_gzip_chunked_eof_recovers_buffered_payload_without_chunk_crlf() {
+        use flate2::write::GzEncoder;
+        use flate2::Compression;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
+        encoder.write_all(b"data: first\n\n").unwrap();
+        encoder.flush().unwrap();
+        let split = encoder.get_ref().len();
+        encoder
+            .write_all("data: tail 中文🙂\n\n".as_bytes())
+            .unwrap();
+        let gzip = encoder.finish().unwrap();
+        let (fk, ca, sa) = test_flow();
+        let mut parser = HttpParser::new();
+        let mut client_buf = BytesMut::from("GET /stream HTTP/1.1\r\n\r\n");
+        let mut server_buf = BytesMut::from("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nContent-Encoding: gzip\r\n\r\n");
+        server_buf.extend_from_slice(format!("{:x}\r\n", split).as_bytes());
+        server_buf.extend_from_slice(&gzip[..split]);
+        server_buf.extend_from_slice(format!("\r\n{:x}\r\n", gzip.len() - split).as_bytes());
+        server_buf.extend_from_slice(&gzip[split..]);
+        // EOF before the last chunk's trailing CRLF: every compressed payload
+        // byte is present and the previous chunk was already streamed out.
+        let mut output = Vec::new();
+        assert_eq!(
+            parser.parse(
+                &mut client_buf,
+                &mut server_buf,
+                &fk,
+                ca,
+                sa,
+                0,
+                1,
+                2,
+                &mut output
+            ),
+            ParseResult::Ok
+        );
+        assert_eq!(sse_fields(&output), vec![("", "first")]);
+        parser.finish_response(&mut server_buf, &fk, ca, sa, 2, &mut output);
+        assert_eq!(
+            sse_fields(&output),
+            vec![("", "first"), ("", "tail 中文🙂")]
+        );
+        assert_eq!(
+            output
+                .iter()
+                .filter(|event| matches!(event, HttpParseEvent::HttpResponse(_)))
+                .count(),
+            1
+        );
+        assert!(server_buf.is_empty());
     }
 
     #[test]

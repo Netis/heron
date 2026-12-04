@@ -79,7 +79,7 @@ h-export = { path = "h-export" }
 h-turn = { path = "h-turn" }
 h-metrics = { path = "h-metrics" }
 h-storage = { path = "h-storage" }
-h-storage-duckdb = { path = "h-storage-duckdb" }
+h-storage-duckdb = { path = "h-storage-duckdb", default-features = false }
 h-storage-clickhouse = { path = "h-storage-clickhouse" }
 h-storage-aglake = { path = "h-storage-aglake" }
 h-pcap-extract = { path = "h-pcap-extract" }
@@ -91,7 +91,7 @@ mime_guess = "2"
 # bugs behind the prod outage — #22591 (ARTOperator::Delete on nested leaf),
 # #22094 (RemoveFromIndexes / "remove all rows merging checkpoint deltas"),
 # #22503 (BlockAllocator invalid memory access → the SIGSEGV). Cargo.lock pins it.
-duckdb = { version = "1", features = ["bundled", "json"] }
+duckdb = { version = "1" }
 # ClickHouse backend client — HTTP interface, serde RowBinary, async/Tokio.
 # lz4 is the crate's default compression; kept explicit for clarity.
 clickhouse = { version = "0.15", features = ["lz4"] }
@@ -103,4 +103,4 @@ clickhouse = { version = "0.15", features = ["lz4"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2", "gzip"] }
 chrono = "0.4"
 tdigest = "0.2"
-h-api = { path = "h-api" }
+h-api = { path = "h-api", default-features = false }

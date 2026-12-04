@@ -33,6 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 
 use h_turn::proxy_pair::group_all;
 
@@ -65,30 +66,60 @@ impl Default for PairSweeperConfig {
     }
 }
 
-/// Spawn the sweeper. Runs until `storage` is dropped from every other
-/// holder AND the inner sleep wakes — in practice the task lives for the
-/// process lifetime. Errors during a sweep are logged and the sweeper
-/// continues; one bad sweep should never take down the pipeline.
+/// Spawn a process-lifetime sweeper. It holds its own storage reference and
+/// runs until explicitly aborted or the runtime stops. Use
+/// [`spawn_pair_sweeper_with_shutdown`] when a final sweep is required.
+/// Periodic failures are logged and retried on the next tick.
 pub fn spawn_pair_sweeper(
     cfg: PairSweeperConfig,
     storage: Arc<dyn StorageBackend>,
 ) -> JoinHandle<()> {
+    spawn_pair_sweeper_with_shutdown(cfg, storage, CancellationToken::new())
+}
+
+/// Spawn a cooperatively stopped sweeper. Cancel `shutdown` after the storage
+/// sink has drained. Stop is observed only between complete sweep/checkpoint
+/// batches, then one final sweep/checkpoint runs even before the first tick.
+/// Final maintenance failures panic so the supervising join observes failure.
+pub fn spawn_pair_sweeper_with_shutdown(
+    cfg: PairSweeperConfig,
+    storage: Arc<dyn StorageBackend>,
+    shutdown: CancellationToken,
+) -> JoinHandle<()> {
     tokio::spawn(async move {
-        // Stagger the first sweep so it doesn't fire the same instant as
-        // service start (the DB may still be empty / cold).
-        tokio::time::sleep(cfg.interval).await;
+        let mut checkpoint_pending = false;
         loop {
+            // Stagger the first periodic sweep. Cancellation only selects
+            // against this sleep, never against metadata writes/checkpoints.
+            tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    sweep_once(&storage, cfg.lookback).await
+                        .unwrap_or_else(|e| panic!("pair-sweeper: final sweep failed: {e}"));
+                    storage.checkpoint_traces_writer().await
+                        .unwrap_or_else(|e| panic!("pair-sweeper: final CHECKPOINT failed: {e}"));
+                    return;
+                }
+                _ = tokio::time::sleep(cfg.interval) => {}
+            }
             match sweep_once(&storage, cfg.lookback).await {
-                Ok(_) => {
-                    // CHECKPOINT after each successful batch so the
-                    // MVCC tombstone chain doesn't grow into the
-                    // DuckDB "Failed to delete all rows from index"
-                    // FATAL trap. Cheap when nothing to compact.
-                    if let Err(e) = storage.checkpoint_traces_writer().await {
-                        tracing::warn!(error = %e, "pair-sweeper: post-sweep CHECKPOINT failed");
+                Ok(stats) => {
+                    // Only our metadata UPDATEs need this extra checkpoint.
+                    // Unchanged sweeps must not pause unrelated body writers.
+                    checkpoint_pending |= stats.turns_tagged > 0;
+                    if checkpoint_pending {
+                        match storage.checkpoint_traces_writer().await {
+                            Ok(()) => checkpoint_pending = false,
+                            Err(e) => {
+                                tracing::warn!(error = %e, "pair-sweeper: post-sweep CHECKPOINT failed")
+                            }
+                        }
                     }
                 }
                 Err(e) => {
+                    // A failed sweep may have committed earlier member updates.
+                    // Keep maintenance pending until a checkpoint succeeds.
+                    checkpoint_pending = true;
                     let msg = format!("{e}");
                     tracing::warn!(error = %e, "pair-sweeper: sweep failed; continuing");
                     // The DuckDB invalidation FATAL is global to every
@@ -114,7 +145,6 @@ pub fn spawn_pair_sweeper(
                     }
                 }
             }
-            tokio::time::sleep(cfg.interval).await;
         }
     })
 }
@@ -137,7 +167,9 @@ pub async fn sweep_once(
             let patch = g
                 .metadata_for(&member.turn_id)
                 .expect("member belongs to group it came from");
-            storage.update_trace_metadata(&member.turn_id, patch).await?;
+            storage
+                .update_trace_metadata(&member.turn_id, patch)
+                .await?;
             turns_tagged += 1;
         }
     }
@@ -166,12 +198,16 @@ mod tests {
     use crate::query::*;
     use crate::retention::{RetentionPolicy, RetentionReport};
     use async_trait::async_trait;
-    use std::collections::HashMap;
-    use std::sync::Mutex as StdMutex;
     use h_common::error::Result;
     use h_llm::model::LlmCall;
     use h_metrics::model::{LlmFinishMetric, LlmMetric};
     use h_protocol::HttpExchange;
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Mutex as StdMutex;
+    use tokio::sync::Notify;
+    use tokio_util::sync::CancellationToken;
+    use tokio_util::task::AbortOnDropHandle;
 
     use h_turn::proxy_pair::PairCandidate;
     use h_turn::Trace;
@@ -179,9 +215,23 @@ mod tests {
     /// In-memory stub storage that holds the candidates the sweeper will
     /// see and records the metadata patches it writes back. Lets us test
     /// the sweeper without a real DB.
+    #[derive(Default)]
     struct StubStorage {
         candidates: Vec<PairCandidate>,
         updates: StdMutex<HashMap<String, serde_json::Value>>,
+        pause_after_first: bool,
+        first_written: Notify,
+        release_writes: Notify,
+        checkpoints: AtomicUsize,
+        pause_checkpoint: bool,
+        checkpoint_started: Notify,
+        release_checkpoint: Notify,
+        fail_query: bool,
+        fail_checkpoint: bool,
+        fail_first_checkpoint: bool,
+        fail_update_once: AtomicBool,
+        sweeps: AtomicUsize,
+        sweep_started: Notify,
     }
 
     #[async_trait]
@@ -341,14 +391,54 @@ mod tests {
             Ok(RetentionReport::default())
         }
         async fn query_pair_candidates(&self, _: i64, _: i64) -> Result<Vec<PairCandidate>> {
-            Ok(self.candidates.clone())
+            self.sweeps.fetch_add(1, Ordering::SeqCst);
+            self.sweep_started.notify_one();
+            if self.fail_query {
+                return Err(h_common::error::AppError::Storage(
+                    "candidate query failed".into(),
+                ));
+            }
+            // Match the real backend: paired members disappear from later sweeps.
+            let updates = self.updates.lock().unwrap();
+            Ok(self
+                .candidates
+                .iter()
+                .filter(|candidate| !updates.contains_key(&candidate.turn_id))
+                .cloned()
+                .collect())
         }
         async fn update_trace_metadata(
             &self,
             turn_id: &str,
             patch: serde_json::Value,
         ) -> Result<()> {
-            self.updates.lock().unwrap().insert(turn_id.into(), patch);
+            let first = {
+                let mut updates = self.updates.lock().unwrap();
+                if !updates.is_empty() && self.fail_update_once.swap(false, Ordering::SeqCst) {
+                    return Err(h_common::error::AppError::Storage(
+                        "metadata update failed".into(),
+                    ));
+                }
+                updates.insert(turn_id.into(), patch);
+                updates.len() == 1
+            };
+            if self.pause_after_first && first {
+                self.first_written.notify_one();
+                self.release_writes.notified().await;
+            }
+            Ok(())
+        }
+        async fn checkpoint_traces_writer(&self) -> Result<()> {
+            let previous = self.checkpoints.fetch_add(1, Ordering::SeqCst);
+            if self.pause_checkpoint && previous == 0 {
+                self.checkpoint_started.notify_one();
+                self.release_checkpoint.notified().await;
+            }
+            if self.fail_checkpoint || (self.fail_first_checkpoint && previous == 0) {
+                return Err(h_common::error::AppError::Storage(
+                    "checkpoint failed".into(),
+                ));
+            }
             Ok(())
         }
     }
@@ -370,6 +460,258 @@ mod tests {
         }
     }
 
+    fn matched_pair() -> Vec<PairCandidate> {
+        vec![
+            cand("outer", "S", 100_000, 200_000, "client->host"),
+            cand("inner", "S", 102_000, 199_000, "bridge->upstream"),
+        ]
+    }
+
+    async fn wait_for_sweeps(storage: &StubStorage, count: usize) {
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while storage.sweeps.load(Ordering::SeqCst) < count {
+                storage.sweep_started.notified().await;
+            }
+        })
+        .await
+        .expect("periodic sweeps must run");
+    }
+
+    #[tokio::test]
+    async fn periodic_sweeps_without_updates_do_not_checkpoint() {
+        for candidates in [
+            vec![],
+            vec![cand("lone", "S", 100_000, 200_000, "client->host")],
+        ] {
+            let storage = Arc::new(StubStorage {
+                candidates,
+                ..Default::default()
+            });
+            let shutdown = CancellationToken::new();
+            let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+                PairSweeperConfig {
+                    interval: Duration::from_millis(1),
+                    ..Default::default()
+                },
+                storage.clone(),
+                shutdown.clone(),
+            ));
+            wait_for_sweeps(&storage, 3).await;
+            assert_eq!(
+                storage.checkpoints.load(Ordering::SeqCst),
+                0,
+                "read-only pairing sweeps must not pause unrelated body writers"
+            );
+            shutdown.cancel();
+            handle.await.unwrap();
+            assert_eq!(
+                storage.checkpoints.load(Ordering::SeqCst),
+                1,
+                "EOF must still checkpoint without any metadata updates"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn periodic_checkpoint_retries_after_members_leave_candidates() {
+        let storage = Arc::new(StubStorage {
+            candidates: matched_pair(),
+            fail_first_checkpoint: true,
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig {
+                interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+            storage.clone(),
+            shutdown.clone(),
+        ));
+        wait_for_sweeps(&storage, 3).await;
+        assert_eq!(storage.updates.lock().unwrap().len(), 2);
+        assert_eq!(
+            storage.checkpoints.load(Ordering::SeqCst),
+            2,
+            "retry the failed checkpoint once, then skip unchanged sweeps"
+        );
+        shutdown.cancel();
+        handle.await.unwrap();
+        assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn partial_metadata_failure_keeps_checkpoint_pending() {
+        let storage = Arc::new(StubStorage {
+            candidates: matched_pair(),
+            fail_update_once: AtomicBool::new(true),
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig {
+                interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+            storage.clone(),
+            shutdown.clone(),
+        ));
+        wait_for_sweeps(&storage, 3).await;
+        assert_eq!(storage.updates.lock().unwrap().len(), 1);
+        assert_eq!(
+            storage.checkpoints.load(Ordering::SeqCst),
+            1,
+            "checkpoint the partial update even when the next sweep writes nothing"
+        );
+        shutdown.cancel();
+        handle.await.unwrap();
+        assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn shutdown_before_first_tick_sweeps_and_checkpoints() {
+        let storage = Arc::new(StubStorage {
+            candidates: matched_pair(),
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig {
+                interval: Duration::from_secs(3600),
+                ..Default::default()
+            },
+            storage.clone(),
+            shutdown,
+        ));
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("stop must bypass the first interval")
+            .unwrap();
+        let updates = storage.updates.lock().unwrap();
+        assert_eq!(updates.len(), 2);
+        assert_eq!(updates["outer"]["proxy"]["role"], "proxy_in");
+        assert_eq!(updates["inner"]["proxy"]["role"], "proxy_out");
+        assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn shutdown_finishes_both_pair_members_before_final_sweep() {
+        let storage = Arc::new(StubStorage {
+            candidates: matched_pair(),
+            pause_after_first: true,
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        let mut handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig {
+                interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+            storage.clone(),
+            shutdown.clone(),
+        ));
+        tokio::time::timeout(Duration::from_secs(1), storage.first_written.notified())
+            .await
+            .expect("first member must be persisted");
+        shutdown.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut handle)
+                .await
+                .is_err(),
+            "stop must not cancel the partially persisted pair"
+        );
+        assert_eq!(storage.updates.lock().unwrap().len(), 1);
+        storage.release_writes.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("in-flight and final sweeps must finish")
+            .unwrap();
+        assert_eq!(storage.updates.lock().unwrap().len(), 2);
+        assert_eq!(
+            storage.checkpoints.load(Ordering::SeqCst),
+            2,
+            "the in-flight batch and final sweep both checkpoint"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_cancel_inflight_checkpoint() {
+        let storage = Arc::new(StubStorage {
+            candidates: matched_pair(),
+            pause_checkpoint: true,
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        let mut handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig {
+                interval: Duration::from_millis(1),
+                ..Default::default()
+            },
+            storage.clone(),
+            shutdown.clone(),
+        ));
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            storage.checkpoint_started.notified(),
+        )
+        .await
+        .expect("periodic checkpoint must start");
+        shutdown.cancel();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(30), &mut handle)
+                .await
+                .is_err(),
+            "stop must wait for the in-flight checkpoint"
+        );
+        storage.release_checkpoint.notify_one();
+        tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("final checkpoint must finish")
+            .unwrap();
+        assert_eq!(storage.checkpoints.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn final_sweep_failure_is_observable() {
+        let storage = Arc::new(StubStorage {
+            fail_query: true,
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig::default(),
+            storage,
+            shutdown,
+        ));
+        let error = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("failed final sweep must terminate")
+            .expect_err("must report failure");
+        assert!(error.is_panic());
+    }
+
+    #[tokio::test]
+    async fn final_checkpoint_failure_is_observable() {
+        let storage = Arc::new(StubStorage {
+            fail_checkpoint: true,
+            ..Default::default()
+        });
+        let shutdown = CancellationToken::new();
+        shutdown.cancel();
+        let handle = AbortOnDropHandle::new(spawn_pair_sweeper_with_shutdown(
+            PairSweeperConfig::default(),
+            storage,
+            shutdown,
+        ));
+        let error = tokio::time::timeout(Duration::from_secs(1), handle)
+            .await
+            .expect("failed final checkpoint must terminate")
+            .expect_err("must report failure");
+        assert!(error.is_panic());
+    }
+
     #[tokio::test]
     async fn sweep_once_writes_metadata_for_matched_pair() {
         // Real-data shape: outer leg encloses inner, network views differ.
@@ -379,6 +721,7 @@ mod tests {
                 cand("inner", "S", 102_000, 199_000, "bridge->upstream"),
             ],
             updates: StdMutex::new(HashMap::new()),
+            ..Default::default()
         }) as Arc<dyn StorageBackend>;
         let stats = sweep_once(&stub, Duration::from_secs(60)).await.unwrap();
         assert_eq!(stats.pairs_assigned, 1);
@@ -400,6 +743,7 @@ mod tests {
                 cand("inner", "S", 348_296_000, 350_587_000, "bridge->upstream"),
             ],
             updates: StdMutex::new(HashMap::new()),
+            ..Default::default()
         });
         let stub = stub_inner.clone() as Arc<dyn StorageBackend>;
         let stats = sweep_once(&stub, Duration::from_secs(3600)).await.unwrap();
@@ -454,6 +798,7 @@ mod tests {
                 cand("c_hop", "S", 1_002_000, 2_999_000, "172.17.0.1->172.17.0.4"),
             ],
             updates: StdMutex::new(HashMap::new()),
+            ..Default::default()
         });
         let stub = stub_inner.clone() as Arc<dyn StorageBackend>;
         let stats = sweep_once(&stub, Duration::from_secs(3600)).await.unwrap();
@@ -493,6 +838,7 @@ mod tests {
         let stub = Arc::new(StubStorage {
             candidates: vec![cand("solo", "S", 0, 1000, "v")],
             updates: StdMutex::new(HashMap::new()),
+            ..Default::default()
         }) as Arc<dyn StorageBackend>;
         let stats = sweep_once(&stub, Duration::from_secs(60)).await.unwrap();
         assert_eq!(stats.pairs_assigned, 0);

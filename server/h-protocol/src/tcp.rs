@@ -45,9 +45,15 @@ enum ClientSide {
 struct DirState {
     /// Reassembled in-order bytes pending HTTP parse.
     buf: BytesMut,
+    /// Remembers a large backing allocation even after splitting narrows the
+    /// visible capacity. Cleared only when that backing is detached/discarded.
+    large_backing: bool,
     /// Next expected sequence number; `None` until we observe SYN or the
     /// first data packet (mid-stream sync).
     next_seq: Option<u32>,
+    /// Sequence immediately after this direction's final payload. FIN is only
+    /// effective once all preceding bytes have been reassembled.
+    fin_seq: Option<u32>,
     /// Timestamp of the most recent data packet in this direction. Used as
     /// the stamping time for HTTP requests/responses at parse time — on
     /// keep-alive connections the connection's first-packet time is not a
@@ -56,9 +62,9 @@ struct DirState {
     /// Out-of-order segment buffer. Lazily allocated: stays `None` for any
     /// flow that never sees an OOO arrival, so the in-order hot path costs
     /// one `Option` discriminant test. Capped at `OOO_CAP_SEGMENTS`; when
-    /// full we evict the lowest-seq entry. Live span is bounded by the cap
-    /// (≪ 2³¹ bytes), so `BTreeMap`'s natural u32 ordering matches the
-    /// wraparound-aware logical ordering used in `drain_ooo`.
+    /// full we retain the entries closest to `next_seq`, so filling the first
+    /// gap can still advance reassembly. Sequence comparisons use wrapping
+    /// offsets: natural u32 ordering is wrong when a stream crosses zero.
     ooo: Option<BTreeMap<u32, Bytes>>,
 }
 
@@ -66,7 +72,9 @@ impl DirState {
     fn new() -> Self {
         Self {
             buf: BytesMut::new(),
+            large_backing: false,
             next_seq: None,
+            fin_seq: None,
             last_data_ts: 0,
             ooo: None,
         }
@@ -78,8 +86,35 @@ impl DirState {
     /// `next_seq` and `last_data_ts` are not touched here — callers manage
     /// them per resync semantics.
     fn discard_buffers(&mut self) {
-        self.buf.clear();
+        self.buf = BytesMut::new();
+        self.large_backing = false;
         self.ooo = None;
+        self.fin_seq = None;
+    }
+
+    /// Detach a small tail from a formerly large allocation. Sampling before
+    /// parse and remembering earlier calls catches narrowed shared views too.
+    fn reclaim_parsed_buffer(&mut self, previous_capacity: usize) {
+        const LARGE_CAPACITY: usize = 1024 * 1024;
+        const SMALL_TAIL: usize = 64 * 1024;
+        self.large_backing |= previous_capacity >= LARGE_CAPACITY;
+        if self.large_backing && self.buf.len() <= SMALL_TAIL {
+            self.buf = if self.buf.is_empty() {
+                BytesMut::new()
+            } else {
+                BytesMut::from(self.buf.as_ref())
+            };
+            self.large_backing = false;
+        }
+    }
+
+    fn fin_received(&self) -> bool {
+        self.fin_seq.is_some_and(|fin_seq| {
+            // A FIN observed before any payload is not proof that earlier
+            // bytes have arrived. Wait for a sequence baseline or cleanup.
+            self.next_seq
+                .is_some_and(|next| next.wrapping_sub(fin_seq) as i32 >= 0)
+        })
     }
 }
 
@@ -227,15 +262,6 @@ impl TcpFlow {
             return false;
         }
 
-        // FIN handling.
-        if pkt.has_fin() {
-            self.state = match self.state {
-                TcpState::Closing => TcpState::Closed,
-                _ => TcpState::Closing,
-            };
-            // FIN consumes one sequence number; process any remaining payload below.
-        }
-
         // If we haven't seen a SYN, transition to Established on first data.
         if (self.state == TcpState::Init || self.state == TcpState::SynSent)
             && !pkt.payload.is_empty()
@@ -320,7 +346,16 @@ impl TcpFlow {
                     (self.client_side, pkt.direction),
                     (ClientSide::AtoB, Direction::AtoB) | (ClientSide::BtoA, Direction::BtoA)
                 );
+                // A request-looking retransmission is still old TCP data;
+                // it must reach append_payload's deduplication before resync.
+                let starts_new_data = self
+                    .dir_mut(pkt.direction)
+                    .next_seq
+                    .map_or(true, |expected| {
+                        pkt.tcp_seq.wrapping_sub(expected) as i32 >= 0
+                    });
                 if is_client
+                    && starts_new_data
                     && self.http_parser.is_waiting_for_response()
                     && looks_like_http_request(&pkt.payload)
                 {
@@ -373,8 +408,26 @@ impl TcpFlow {
             }
         }
 
-        // Flush pending response on connection close.
-        if self.state == TcpState::Closing || self.state == TcpState::Closed {
+        if pkt.has_fin() {
+            let dir = self.dir_mut(pkt.direction);
+            // Record the final payload sequence once: a duplicate FIN from one
+            // side does not mean the other side has finished sending.
+            dir.fin_seq
+                .get_or_insert(pkt.tcp_seq.wrapping_add(pkt.wire_payload_len));
+        }
+        let a_finished = self.a_to_b.fin_received();
+        let b_finished = self.b_to_a.fin_received();
+        self.state = match (a_finished, b_finished) {
+            (true, true) => TcpState::Closed,
+            (true, false) | (false, true) => TcpState::Closing,
+            (false, false) => self.state,
+        };
+        let server_finished = match self.client_side {
+            ClientSide::AtoB => b_finished,
+            ClientSide::BtoA => a_finished,
+            ClientSide::Unknown => false,
+        };
+        if server_finished {
             self.finish_pending_response(output);
         }
 
@@ -430,14 +483,26 @@ impl TcpFlow {
             // Out-of-order (diff > 0): segment ahead of `expected`. Buffer it;
             // a future in-order arrival will drain it back into `buf`.
             let ooo = dir.ooo.get_or_insert_with(BTreeMap::new);
-            if ooo.len() >= OOO_CAP_SEGMENTS {
-                // Evict oldest (lowest seq). It is the segment furthest from
-                // the current `expected`, so most likely stranded; the freshly
-                // arrived segment is closer to the next in-order arrival.
-                if let Some(oldest) = ooo.keys().next().copied() {
-                    ooo.remove(&oldest);
+            if let Some(buffered) = ooo.get_mut(&pkt.tcp_seq) {
+                // A duplicate needs no extra slot. Keep the longer segment so
+                // a shorter retransmission cannot erase an already-seen tail.
+                if pkt.payload.len() > buffered.len() {
+                    *buffered = pkt.payload.clone();
+                } else {
+                    self.rexmit_ignored_pending = self.rexmit_ignored_pending.saturating_add(1);
                 }
+                return;
+            }
+            if ooo.len() >= OOO_CAP_SEGMENTS {
+                let farthest = *ooo
+                    .keys()
+                    .max_by_key(|&&seq| seq.wrapping_sub(*expected))
+                    .expect("full OOO map");
                 self.ooo_drops_pending = self.ooo_drops_pending.saturating_add(1);
+                if pkt.tcp_seq.wrapping_sub(*expected) >= farthest.wrapping_sub(*expected) {
+                    return;
+                }
+                ooo.remove(&farthest);
             }
             // `pkt.payload` is already a `Bytes` view; insert is a refcount bump.
             ooo.insert(pkt.tcp_seq, pkt.payload.clone());
@@ -446,6 +511,8 @@ impl TcpFlow {
     }
 
     fn try_parse_http(&mut self, output: &mut Vec<HttpParseEvent>) -> bool {
+        let a_capacity = self.a_to_b.buf.capacity();
+        let b_capacity = self.b_to_a.buf.capacity();
         // Determine which buffer is client and which is server.
         let (
             client_buf,
@@ -488,6 +555,8 @@ impl TcpFlow {
             server_last_ts,
             output,
         );
+        self.a_to_b.reclaim_parsed_buffer(a_capacity);
+        self.b_to_a.reclaim_parsed_buffer(b_capacity);
 
         if result == ParseResult::NeedResync {
             tracing::trace!(
@@ -508,6 +577,7 @@ impl TcpFlow {
     }
 
     fn finish_pending_response(&mut self, output: &mut Vec<HttpParseEvent>) {
+        let stamp_from = output.len();
         let (server_buf, client_addr, server_addr, server_last_ts) = match self.client_side {
             ClientSide::AtoB => (
                 &mut self.b_to_a.buf,
@@ -524,6 +594,7 @@ impl TcpFlow {
             ClientSide::Unknown => return,
         };
 
+        let server_capacity = server_buf.capacity();
         self.http_parser.finish_response(
             server_buf,
             &self.flow_key,
@@ -532,6 +603,16 @@ impl TcpFlow {
             server_last_ts,
             output,
         );
+        match self.client_side {
+            ClientSide::AtoB => self.b_to_a.reclaim_parsed_buffer(server_capacity),
+            ClientSide::BtoA => self.a_to_b.reclaim_parsed_buffer(server_capacity),
+            ClientSide::Unknown => {}
+        }
+        if let Some(process) = &self.process {
+            for event in &mut output[stamp_from..] {
+                event.set_process(Some(process.clone()));
+            }
+        }
     }
 
     pub fn is_closed(&self) -> bool {
@@ -565,13 +646,17 @@ fn drain_ooo(dir: &mut DirState) {
         .as_mut()
         .expect("drain_ooo requires next_seq to be set");
 
-    while let Some((&seq, _)) = ooo.iter().next() {
-        let seq_diff = seq.wrapping_sub(*expected) as i32;
-        if seq_diff > 0 {
-            // First entry still has a gap before it — stop.
-            break;
-        }
-        let bytes = ooo.remove(&seq).expect("just peeked");
+    loop {
+        // Natural u32 order puts post-wrap segments before pre-wrap ones.
+        // Inspect the bounded map using offsets from the current stream head.
+        let next = ooo
+            .keys()
+            .copied()
+            .map(|seq| (seq, seq.wrapping_sub(*expected) as i32))
+            .filter(|&(_, diff)| diff <= 0)
+            .min_by_key(|&(_, diff)| diff);
+        let Some((seq, seq_diff)) = next else { break };
+        let bytes = ooo.remove(&seq).expect("just selected");
         if seq_diff == 0 {
             dir.buf.extend_from_slice(&bytes);
             *expected = seq.wrapping_add(bytes.len() as u32);
@@ -616,10 +701,9 @@ const CLEANUP_INTERVAL_US: i64 = 30_000_000;
 const FLOW_TIMEOUT_US: i64 = 120_000_000;
 
 /// Maximum out-of-order segments held per direction before eviction kicks in.
-/// Worst-case memory ≈ 32 × MSS ≈ 48 KB / direction = 96 KB / flow. The cap is
-/// also an implicit guarantee that the buffered window stays well under 2³¹
-/// bytes, so `BTreeMap`'s natural u32 ordering matches wraparound-aware logical
-/// ordering used in `drain_ooo`.
+/// Worst-case memory ≈ 32 × MSS ≈ 48 KB / direction = 96 KB / flow.
+/// Sequence comparisons use wrapping offsets from the current stream head;
+/// a count cap alone cannot make natural u32 ordering wraparound-safe.
 const OOO_CAP_SEGMENTS: usize = 32;
 
 /// A worker that processes packets for a set of flows (flow table).
@@ -660,6 +744,26 @@ impl FlowWorker {
             WorkerInput::Packet(pkt) => self.process_packet(pkt, &mut out),
             WorkerInput::Heartbeat { ts, source_id } => {
                 self.process_heartbeat(ts, source_id, &mut out)
+            }
+        }
+        out
+    }
+
+    /// Drain in-flight responses at upstream EOF. This does not synthesize
+    /// an SSE terminal event: a truncated stream stays visibly incomplete.
+    pub fn finish(&mut self) -> Vec<HttpParseEvent> {
+        let mut out = Vec::new();
+        for (_, mut flow) in self.flows.drain() {
+            flow.finish_pending_response(&mut out);
+        }
+        self.last_cleanup_by_source.clear();
+        for event in &out {
+            match event {
+                HttpParseEvent::HttpResponse(_) => {
+                    self.metrics.counter(Metric::HttpParseResp).inc()
+                }
+                HttpParseEvent::SseEvent(_) => self.metrics.counter(Metric::SseEventsParsed).inc(),
+                _ => {}
             }
         }
         out
@@ -834,6 +938,508 @@ mod tests {
             "10.0.0.2".parse().unwrap(),
             8080,
         )
+    }
+
+    #[test]
+    fn test_completed_large_request_releases_idle_reassembly_allocation() {
+        // Two MiB is enough to exercise geometric buffer growth while keeping
+        // this metadata regression cheap. No captured body is logged or clipped.
+        let body_len = 2 * 1024 * 1024 + 17;
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        let headers = format!(
+            "POST /large HTTP/1.1\r\nHost: localhost\r\nContent-Length: {body_len}\r\n\r\n"
+        );
+        let mut seq = 100;
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, headers.as_bytes(), seq, 0),
+            &mut output,
+        );
+        seq += headers.len() as u32;
+        let segment = [b'x'; 16 * 1024];
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let len = remaining.min(segment.len());
+            flow.push(
+                &make_pkt(&fk, Direction::AtoB, &segment[..len], seq, 0),
+                &mut output,
+            );
+            seq += len as u32;
+            remaining -= len;
+        }
+        let request = output
+            .iter()
+            .find_map(|event| match event {
+                HttpParseEvent::HttpRequest(request) => Some(request),
+                _ => None,
+            })
+            .expect("complete request must be handed downstream");
+        assert_eq!(request.body.len(), body_len);
+        assert!(request.body.iter().all(|&byte| byte == b'x'));
+        flow.push(
+            &make_pkt(
+                &fk,
+                Direction::BtoA,
+                b"HTTP/1.1 204 No Content\r\n\r\n",
+                500,
+                0,
+            ),
+            &mut output,
+        );
+        assert!(output
+            .iter()
+            .any(|event| matches!(event, HttpParseEvent::HttpResponse(_))));
+        output.clear(); // Downstream owners no longer account for any live body.
+        assert!(!flow.is_closed(), "keepalive connection stays available");
+        assert!(flow.a_to_b.buf.is_empty());
+        assert!(flow.b_to_a.buf.is_empty());
+        // capacity() alone misses an empty split view at the end of a large
+        // shared allocation. try_reclaim never allocates: success proves that
+        // the idle direction still owns at least one whole former body buffer.
+        let visible_capacity = flow.a_to_b.buf.capacity();
+        let retains_body_allocation = flow.a_to_b.buf.try_reclaim(body_len);
+        assert!(!retains_body_allocation,
+            "idle TCP direction retains a body-sized allocation: body_len={body_len}, visible_capacity={visible_capacity}, reclaimable_capacity={}", flow.a_to_b.buf.capacity());
+    }
+
+    #[test]
+    fn test_completed_large_response_releases_idle_reassembly_allocation() {
+        let body_len = 2 * 1024 * 1024 + 17;
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, b"GET /large HTTP/1.1\r\n\r\n", 100, 0),
+            &mut output,
+        );
+        let headers = format!("HTTP/1.1 200 OK\r\nContent-Length: {body_len}\r\n\r\n");
+        let mut seq = 500;
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, headers.as_bytes(), seq, 0),
+            &mut output,
+        );
+        seq += headers.len() as u32;
+        let segment = [b'y'; 16 * 1024];
+        let mut remaining = body_len;
+        while remaining > 0 {
+            let len = remaining.min(segment.len());
+            flow.push(
+                &make_pkt(&fk, Direction::BtoA, &segment[..len], seq, 0),
+                &mut output,
+            );
+            seq += len as u32;
+            remaining -= len;
+        }
+        let response = output
+            .iter()
+            .find_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .expect("complete response must be handed downstream");
+        assert_eq!(response.body.len(), body_len);
+        assert!(response.body.iter().all(|&byte| byte == b'y'));
+        output.clear();
+        assert!(flow.b_to_a.buf.is_empty());
+        assert!(
+            !flow.b_to_a.buf.try_reclaim(body_len),
+            "idle server direction retains a body-sized allocation"
+        );
+    }
+
+    #[test]
+    fn test_large_request_compacts_pipelined_tail_without_losing_bytes() {
+        let body_len = 2 * 1024 * 1024 + 17;
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        let headers = format!("POST /large HTTP/1.1\r\nContent-Length: {body_len}\r\n\r\n");
+        let mut seq = 100;
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, headers.as_bytes(), seq, 0),
+            &mut output,
+        );
+        seq += headers.len() as u32;
+        let segment = [b'x'; 16 * 1024];
+        let mut remaining = body_len;
+        while remaining > segment.len() {
+            flow.push(
+                &make_pkt(&fk, Direction::AtoB, &segment, seq, 0),
+                &mut output,
+            );
+            seq += segment.len() as u32;
+            remaining -= segment.len();
+        }
+        let next_request = b"POST /next HTTP/1.1\r\nContent-Length: 2\r\n\r\n{}";
+        let mut last_segment = segment[..remaining].to_vec();
+        last_segment.extend_from_slice(next_request);
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, &last_segment, seq, 0),
+            &mut output,
+        );
+        assert_eq!(
+            &flow.a_to_b.buf[..],
+            next_request,
+            "unparsed pipelined tail is preserved verbatim"
+        );
+        let request = output
+            .iter()
+            .find_map(|event| match event {
+                HttpParseEvent::HttpRequest(request) => Some(request),
+                _ => None,
+            })
+            .expect("first request parsed");
+        assert_eq!(request.body.len(), body_len);
+        assert!(request.body.iter().all(|&byte| byte == b'x'));
+        assert!(
+            !flow.a_to_b.buf.try_reclaim(body_len),
+            "small pipelined tail pins the former large request allocation"
+        );
+        let response = b"HTTP/1.1 204 No Content\r\n\r\n";
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, response, 500, 0),
+            &mut output,
+        );
+        let next = output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpRequest(request) => Some(request),
+                _ => None,
+            })
+            .nth(1)
+            .expect("pipelined request parses after first response");
+        assert_eq!(next.uri, "/next");
+        assert_eq!(&next.body[..], b"{}");
+    }
+
+    #[test]
+    fn test_large_backing_is_released_after_pipelined_tail_drains_next_call() {
+        let first_body_len = 3 * 1024 * 1024 + 512 * 1024;
+        let next_body_len = 128 * 1024 - 128;
+        let large_capacity = 4 * 1024 * 1024;
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        let first_headers =
+            format!("POST /large HTTP/1.1\r\nContent-Length: {first_body_len}\r\n\r\n");
+        let mut seq = 100;
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, first_headers.as_bytes(), seq, 0),
+            &mut output,
+        );
+        seq += first_headers.len() as u32;
+        // Fix the allocation size, not the packet size. Every data packet is
+        // <=16 KiB, including the eight OOO packets coalesced by drain_ooo.
+        flow.a_to_b.buf = BytesMut::with_capacity(large_capacity);
+        let segment = [b'x'; 16 * 1024];
+        let mut remaining = first_body_len;
+        while remaining > segment.len() {
+            flow.push(
+                &make_pkt(&fk, Direction::AtoB, &segment, seq, 0),
+                &mut output,
+            );
+            seq += segment.len() as u32;
+            remaining -= segment.len();
+        }
+        let next_headers =
+            format!("POST /next HTTP/1.1\r\nContent-Length: {next_body_len}\r\n\r\n");
+        let mut next_request = next_headers.as_bytes().to_vec();
+        next_request.resize(next_request.len() + next_body_len, b'y');
+        let mut ahead_seq = seq + remaining as u32;
+        for bytes in next_request.chunks(segment.len()) {
+            flow.push(
+                &make_pkt(&fk, Direction::AtoB, bytes, ahead_seq, 0),
+                &mut output,
+            );
+            ahead_seq += bytes.len() as u32;
+        }
+        assert!(
+            output.is_empty(),
+            "first request waits for its missing last segment"
+        );
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, &segment[..remaining], seq, 0),
+            &mut output,
+        );
+        assert_eq!(&flow.a_to_b.buf[..], &next_request[..]);
+        assert!(flow.a_to_b.buf.len() > 64 * 1024);
+        assert!(
+            flow.a_to_b.buf.capacity() < 1024 * 1024,
+            "first parse hides the large backing behind a small remaining view"
+        );
+        flow.push(
+            &make_pkt(
+                &fk,
+                Direction::BtoA,
+                b"HTTP/1.1 204 No Content\r\n\r\n",
+                500,
+                0,
+            ),
+            &mut output,
+        );
+        let requests: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpRequest(request) => Some(request),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body.len(), first_body_len);
+        assert!(requests[0].body.iter().all(|&byte| byte == b'x'));
+        assert_eq!(requests[1].uri, "/next");
+        assert_eq!(requests[1].body.len(), next_body_len);
+        assert!(requests[1].body.iter().all(|&byte| byte == b'y'));
+        drop(requests);
+        output.clear();
+        assert!(flow.a_to_b.buf.is_empty());
+        assert!(!flow.a_to_b.buf.try_reclaim(large_capacity), "later parse must release the old large backing even after visible capacity falls below the threshold");
+    }
+
+    #[test]
+    fn test_small_sse_packets_reuse_existing_reassembly_allocation() {
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        flow.push(
+            &make_pkt(
+                &fk,
+                Direction::AtoB,
+                b"GET /stream HTTP/1.1\r\n\r\n",
+                100,
+                0,
+            ),
+            &mut output,
+        );
+        let small_capacity = 16 * 1024;
+        flow.b_to_a.buf = BytesMut::with_capacity(small_capacity);
+        let headers = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let mut seq = 500;
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, headers, seq, 0),
+            &mut output,
+        );
+        seq += headers.len() as u32;
+        let chunk = b"b\r\ndata: one\n\n\r\n";
+        for _ in 0..16 {
+            flow.push(&make_pkt(&fk, Direction::BtoA, chunk, seq, 0), &mut output);
+            seq += chunk.len() as u32;
+            assert!(
+                flow.b_to_a.buf.try_reclaim(small_capacity),
+                "small SSE packets should reuse capacity instead of freeing it every packet"
+            );
+        }
+        assert_eq!(
+            output
+                .iter()
+                .filter(|event| matches!(event, HttpParseEvent::SseEvent(_)))
+                .count(),
+            16
+        );
+    }
+
+    #[test]
+    fn test_discard_buffers_releases_large_allocation() {
+        let mut direction = DirState::new();
+        let large_capacity = 2 * 1024 * 1024;
+        direction.buf.resize(large_capacity, b'x');
+        direction.discard_buffers();
+        assert!(direction.buf.is_empty());
+        assert!(
+            !direction.buf.try_reclaim(large_capacity),
+            "resync discard must release the previous large allocation"
+        );
+    }
+
+    #[test]
+    fn test_client_half_close_keeps_server_response_open() {
+        use crate::net::TCP_FIN;
+        for client_direction in [Direction::AtoB, Direction::BtoA] {
+            let server_direction = match client_direction {
+                Direction::AtoB => Direction::BtoA,
+                Direction::BtoA => Direction::AtoB,
+            };
+            let fk = test_flow_key();
+            let mut flow = TcpFlow::new(fk.clone());
+            let mut output = Vec::new();
+            let req = b"GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n";
+            flow.push(&make_pkt(&fk, client_direction, req, 100, 0), &mut output);
+            let head = b"HTTP/1.1 200 OK\r\n\r\nfirst";
+            flow.push(&make_pkt(&fk, server_direction, head, 500, 0), &mut output);
+            let fin = make_pkt(
+                &fk,
+                client_direction,
+                &[],
+                100 + req.len() as u32,
+                TCP_FIN | TCP_ACK,
+            );
+            flow.push(&fin, &mut output);
+            assert!(
+                !output
+                    .iter()
+                    .any(|e| matches!(e, HttpParseEvent::HttpResponse(_))),
+                "client FIN must not finish server response"
+            );
+            flow.push(&fin, &mut output);
+            assert!(
+                !flow.is_closed(),
+                "retransmitted client FIN cannot close both directions"
+            );
+            flow.push(
+                &make_pkt(
+                    &fk,
+                    server_direction,
+                    b" second",
+                    500 + head.len() as u32,
+                    TCP_ACK,
+                ),
+                &mut output,
+            );
+            flow.push(
+                &make_pkt(
+                    &fk,
+                    server_direction,
+                    &[],
+                    507 + head.len() as u32,
+                    TCP_FIN | TCP_ACK,
+                ),
+                &mut output,
+            );
+            assert!(flow.is_closed());
+            let responses: Vec<_> = output
+                .iter()
+                .filter_map(|event| match event {
+                    HttpParseEvent::HttpResponse(response) => Some(response),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(responses.len(), 1);
+            assert_eq!(&responses[0].body[..], b"first second");
+        }
+    }
+
+    #[test]
+    fn test_server_fin_waits_for_missing_response_bytes() {
+        use crate::net::TCP_FIN;
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        flow.push(
+            &make_pkt(&fk, Direction::AtoB, b"GET / HTTP/1.1\r\n\r\n", 100, 0),
+            &mut output,
+        );
+        let head = b"HTTP/1.1 200 OK\r\n\r\nfirst";
+        flow.push(&make_pkt(&fk, Direction::BtoA, head, 500, 0), &mut output);
+        let next = 500 + head.len() as u32;
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, b"second", next + 1, TCP_FIN | TCP_ACK),
+            &mut output,
+        );
+        assert!(
+            !output
+                .iter()
+                .any(|e| matches!(e, HttpParseEvent::HttpResponse(_))),
+            "server FIN ahead of a gap cannot finish the response"
+        );
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, b" ", next, TCP_ACK),
+            &mut output,
+        );
+        let responses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(&responses[0].body[..], b"first second");
+    }
+
+    #[test]
+    fn test_request_retransmission_does_not_reset_inflight_response() {
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        let mut output = Vec::new();
+        let req = b"GET /data HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        flow.push(&make_pkt(&fk, Direction::AtoB, req, 100, 0), &mut output);
+        let head = b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nhe";
+        flow.push(&make_pkt(&fk, Direction::BtoA, head, 500, 0), &mut output);
+        assert!(
+            !flow.push(&make_pkt(&fk, Direction::AtoB, req, 100, 0), &mut output),
+            "retransmission must not resync"
+        );
+        flow.push(
+            &make_pkt(&fk, Direction::BtoA, b"llo", 500 + head.len() as u32, 0),
+            &mut output,
+        );
+        assert_eq!(
+            output
+                .iter()
+                .filter(|e| matches!(e, HttpParseEvent::HttpRequest(_)))
+                .count(),
+            1
+        );
+        let responses: Vec<_> = output
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(&responses[0].body[..], b"hello");
+        assert_eq!(flow.take_append_stats().2, 1);
+    }
+
+    #[test]
+    fn test_ooo_capacity_preserves_gap_nearest_segments() {
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        flow.a_to_b.next_seq = Some(1);
+        for seq in 2..=34 {
+            flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"x", seq, 0));
+        }
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"a", 1, 0));
+        assert_eq!(&flow.a_to_b.buf[..], b"axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        assert_eq!(flow.a_to_b.next_seq, Some(34));
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"z", 34, 0));
+        assert_eq!(&flow.a_to_b.buf[..], b"axxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxz");
+        assert_eq!(flow.take_append_stats().0, 1);
+    }
+
+    #[test]
+    fn test_ooo_duplicate_at_capacity_does_not_evict_or_shorten() {
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        flow.a_to_b.next_seq = Some(1);
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"bc", 2, 0));
+        for seq in 4..=34 {
+            flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"x", seq, 0));
+        }
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"b", 2, 0));
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"a", 1, 0));
+        assert_eq!(&flow.a_to_b.buf[..], b"abcxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx");
+        assert_eq!(flow.a_to_b.next_seq, Some(35));
+        assert_eq!(
+            flow.take_append_stats().0,
+            0,
+            "same-sequence duplicate consumes no extra capacity"
+        );
+    }
+
+    #[test]
+    fn test_ooo_drain_across_sequence_wrap() {
+        let fk = test_flow_key();
+        let mut flow = TcpFlow::new(fk.clone());
+        flow.a_to_b.next_seq = Some(u32::MAX - 1);
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"b", u32::MAX, 0));
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"d", 1, 0));
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"a", u32::MAX - 1, 0));
+        flow.append_payload(&make_pkt(&fk, Direction::AtoB, b"c", 0, 0));
+        assert_eq!(&flow.a_to_b.buf[..], b"abcd");
+        assert_eq!(flow.a_to_b.next_seq, Some(2));
     }
 
     #[test]
@@ -1184,6 +1790,192 @@ mod tests {
         // start() just finalizes the registry; handles already hold their own Arcs.
         let _ = sys.start();
         (FlowWorker::new(metrics.clone()), metrics)
+    }
+
+    #[test]
+    fn test_worker_fin_before_first_server_payload_keeps_response() {
+        let (mut worker, metrics) = new_test_worker();
+        let fk = test_flow_key();
+        let mut events = Vec::new();
+        for (direction, payload, seq, flags) in [
+            (Direction::AtoB, &b"GET / HTTP/1.1\r\n\r\n"[..], 100, 0x10),
+            (Direction::AtoB, &b""[..], 118, 0x11),
+            (Direction::BtoA, &b""[..], 540, 0x11),
+        ] {
+            events.extend(worker.process(WorkerInput::Packet(make_pkt(
+                &fk, direction, payload, seq, flags,
+            ))));
+        }
+        assert_eq!(
+            worker.flow_count(),
+            1,
+            "FIN without a sequence baseline must wait for response data"
+        );
+        events.extend(worker.process(WorkerInput::Packet(make_pkt(
+            &fk,
+            Direction::BtoA,
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK",
+            500,
+            0x10,
+        ))));
+        let responses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(responses.len(), 1);
+        assert_eq!(&responses[0].body[..], b"OK");
+        assert_eq!(
+            worker.flow_count(),
+            0,
+            "both FINs are satisfied once the response arrives"
+        );
+        assert_eq!(metrics.counter(Metric::HttpParseResp).get(), 1);
+        assert!(
+            worker.finish().is_empty(),
+            "EOF must not duplicate the response"
+        );
+    }
+
+    #[test]
+    fn test_worker_double_fin_with_baselines_reclaims_flow() {
+        let (mut worker, _) = new_test_worker();
+        let fk = test_flow_key();
+        let mut events = Vec::new();
+        for (direction, payload, seq, flags) in [
+            (Direction::AtoB, &b"GET / HTTP/1.1\r\n\r\n"[..], 100, 0x10),
+            (
+                Direction::BtoA,
+                &b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK"[..],
+                500,
+                0x10,
+            ),
+            (Direction::AtoB, &b""[..], 118, 0x11),
+            (Direction::BtoA, &b""[..], 540, 0x11),
+        ] {
+            events.extend(worker.process(WorkerInput::Packet(make_pkt(
+                &fk, direction, payload, seq, flags,
+            ))));
+        }
+        assert_eq!(worker.flow_count(), 0);
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| matches!(event, HttpParseEvent::HttpResponse(_)))
+                .count(),
+            1
+        );
+        assert!(worker.finish().is_empty());
+    }
+
+    #[test]
+    fn test_worker_fin_without_server_baseline_still_expires() {
+        let (mut worker, metrics) = new_test_worker();
+        let fk = test_flow_key();
+        for (direction, payload, seq, flags) in [
+            (Direction::AtoB, &b"GET / HTTP/1.1\r\n\r\n"[..], 100, 0x10),
+            (Direction::AtoB, &b""[..], 118, 0x11),
+            (Direction::BtoA, &b""[..], 540, 0x11),
+        ] {
+            let _ = worker.process(WorkerInput::Packet(make_pkt(
+                &fk, direction, payload, seq, flags,
+            )));
+        }
+        assert_eq!(worker.flow_count(), 1);
+        let events = worker.process(WorkerInput::Heartbeat {
+            ts: 200_000_000,
+            source_id: String::new(),
+        });
+        assert_eq!(worker.flow_count(), 0);
+        assert_eq!(metrics.counter(Metric::FlowsExpired).get(), 1);
+        assert!(
+            events
+                .iter()
+                .all(|event| matches!(event, HttpParseEvent::Heartbeat { .. })),
+            "missing headers must not invent a response"
+        );
+    }
+
+    #[test]
+    fn test_worker_finish_flushes_responses_once_with_metrics_and_process() {
+        let (mut worker, metrics) = new_test_worker();
+        let process = ProcessInfo::new(42, "test-client");
+        for (port, response) in [
+            (5000, &b"HTTP/1.1 200 OK\r\n\r\npartial body"[..]),
+            (
+                5001,
+                &b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\ndata: final"[..],
+            ),
+        ] {
+            let fk = FlowKey::new(
+                String::new(),
+                "127.0.0.1".parse().unwrap(),
+                port,
+                "127.0.0.1".parse().unwrap(),
+                8080,
+            );
+            let mut request =
+                make_pkt_ts(&fk, Direction::AtoB, b"GET / HTTP/1.1\r\n\r\n", 100, 0, 10);
+            request.process = Some(process.clone());
+            let _ = worker.process(WorkerInput::Packet(request));
+            let events = worker.process(WorkerInput::Packet(make_pkt_ts(
+                &fk,
+                Direction::BtoA,
+                response,
+                500,
+                0,
+                20,
+            )));
+            assert!(events.is_empty());
+        }
+        let events = worker.finish();
+        let mut responses: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::HttpResponse(response) => Some(response),
+                _ => None,
+            })
+            .collect();
+        responses.sort_by_key(|response| response.client_addr.1);
+        assert_eq!(responses.len(), 2);
+        assert_eq!(&responses[0].body[..], b"partial body");
+        assert_eq!(responses[0].complete_timestamp_us, 20);
+        assert!(responses[1].body.is_empty());
+        let sse: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                HttpParseEvent::SseEvent(event) => Some(event),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sse.len(), 1);
+        assert_eq!(sse[0].data, "final");
+        assert_eq!(sse[0].process.as_ref(), Some(&process));
+        assert!(responses
+            .iter()
+            .all(|response| response.process.as_ref() == Some(&process)));
+        assert_eq!(metrics.counter(Metric::HttpParseResp).get(), 2);
+        assert_eq!(metrics.counter(Metric::SseEventsParsed).get(), 1);
+        assert_eq!(worker.flow_count(), 0);
+        assert!(worker.finish().is_empty(), "EOF drain is idempotent");
+    }
+
+    #[test]
+    fn test_worker_finish_does_not_invent_response_without_headers() {
+        let (mut worker, metrics) = new_test_worker();
+        let fk = test_flow_key();
+        let _ = worker.process(WorkerInput::Packet(make_pkt(
+            &fk,
+            Direction::AtoB,
+            b"GET / HTTP/1.1\r\n\r\n",
+            100,
+            0,
+        )));
+        assert!(worker.finish().is_empty());
+        assert_eq!(metrics.counter(Metric::HttpParseResp).get(), 0);
+        assert_eq!(worker.flow_count(), 0);
     }
 
     #[test]
@@ -1551,11 +2343,9 @@ mod tests {
     }
 
     #[test]
-    fn test_ooo_cap_eviction_evicts_oldest_and_bumps_drop() {
-        // Buffer 33 OOO segments at seqs 100, 200, ..., 3300 — gap to
-        // expected=1 is huge, so all stay buffered. The 33rd insert must
-        // hit the cap (32) and evict the lowest-seq entry (seq=100), bumping
-        // TcpOutOfOrderDrops once. The smallest remaining seq is 200.
+    fn test_ooo_cap_retains_nearest_segments_and_bumps_drop() {
+        // Keep the 32 segments nearest expected=1. A farther 33rd arrival
+        // must not discard seq=100, which would leave the first gap unfillable.
         let (mut worker, metrics) = new_test_worker();
         let fk = test_flow_key();
         handshake(&mut worker, &fk);
@@ -1574,10 +2364,10 @@ mod tests {
 
         assert_eq!(
             metrics.counter(Metric::TcpOutOfOrderBuffered).get(),
-            (OOO_CAP_SEGMENTS as u64) + 1
+            OOO_CAP_SEGMENTS as u64
         );
         assert_eq!(metrics.counter(Metric::TcpOutOfOrderDrops).get(), 1);
-        assert_eq!(flow_a_to_b_ooo_smallest_seq(&worker, &fk), Some(200));
+        assert_eq!(flow_a_to_b_ooo_smallest_seq(&worker, &fk), Some(100));
     }
 
     #[test]
