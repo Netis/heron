@@ -105,6 +105,27 @@ describe("parseOpenAiChatCall — request", () => {
 })
 
 describe("parseOpenAiChatCall — response", () => {
+  it("retains reasoning alias output for response display", () => {
+    const body = JSON.stringify({ choices: [{
+      index: 0,
+      message: { role: "assistant", content: null, reasoning: "Synthetic reasoning alias" },
+      finish_reason: "stop",
+    }] })
+    const message = parseOpenAiChatCall(null, body).response.choices[0].message
+    expect(message.reasoning_content).toBe("Synthetic reasoning alias")
+    expect(body).toContain('"reasoning":"Synthetic reasoning alias"')
+    expect(body).not.toContain("reasoning_content")
+  })
+
+  it("keeps reasoning_content preferred when both reasoning spellings exist", () => {
+    const body = JSON.stringify({ choices: [{
+      index: 0,
+      message: { role: "assistant", reasoning_content: "Primary synthetic reasoning", reasoning: "Fallback synthetic reasoning" },
+      finish_reason: "stop",
+    }] })
+    expect(parseOpenAiChatCall(null, body).response.choices[0].message.reasoning_content).toBe("Primary synthetic reasoning")
+  })
+
   it("text output: choices[0].message.content is a string", () => {
     const call = parseOpenAiChatCall(null, fx("openai_chat_output_text.json"))
     expect(call.response.choices).toHaveLength(1)

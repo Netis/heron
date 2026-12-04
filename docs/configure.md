@@ -84,6 +84,12 @@ bpf_filter = "tcp port 8000"   # see "BPF filters" below
 snaplen = 262144               # max bytes per packet (256 KiB default)
 ```
 
+Each live source requests a 64 MiB libpcap capture buffer to absorb short
+packet bursts. The operating system determines the actual allocation. This
+bounded per-source reserve does not replace downstream capacity planning;
+sustained overload can still drop packets. The startup log reports the
+requested buffer size, and capture counters report observed kernel drops.
+
 #### `pcap-file` — replay from a file
 
 ```toml

@@ -1,6 +1,7 @@
 import { StatusBadge } from "@/components/ui/status-badge"
 import { FinishBadge } from "@/components/ui/finish-badge"
 import { formatMs, formatNumber } from "@/lib/format"
+import { deriveCallOutcome } from "@/lib/call-outcome"
 import type { LlmCallDetail } from "@/types/api"
 
 function SummaryCard({ label, children }: { label: string; children: React.ReactNode }) {
@@ -17,6 +18,7 @@ interface Props {
 }
 
 export function SummaryCards({ detail }: Props) {
+  const outcome = deriveCallOutcome(detail)
   return (
     <div className="grid grid-cols-4 gap-3">
       <SummaryCard label="Wire API / Model">
@@ -28,7 +30,7 @@ export function SummaryCards({ detail }: Props) {
       <SummaryCard label="Status / Finish">
         <div className="flex items-center gap-2">
           <StatusBadge status={detail.status_code} />
-          <FinishBadge reason={detail.finish_reason} />
+          <FinishBadge reason={detail.finish_reason} isStream={detail.is_stream} statusCode={detail.status_code} />
         </div>
       </SummaryCard>
       <SummaryCard label={detail.is_stream ? "TTFT / E2E" : "TTFB / E2E"}>
@@ -75,6 +77,14 @@ export function SummaryCards({ detail }: Props) {
           {formatNumber(detail.total_tokens)}
         </div>
       </SummaryCard>
+      {outcome.streamState === "stream-error" && (
+        <div role="alert" className="col-span-4 rounded-lg border border-red-300 bg-red-50 px-3 py-2 text-xs text-red-700 dark:border-red-900/40 dark:bg-red-900/20 dark:text-red-300">
+          <div className="font-medium">Stream error</div>
+          <pre className="mt-1 max-h-[240px] overflow-auto whitespace-pre-wrap break-words font-mono text-[11px]">
+            {JSON.stringify(outcome.error, null, 2)}
+          </pre>
+        </div>
+      )}
     </div>
   )
 }

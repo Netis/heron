@@ -3,6 +3,7 @@ import { ChevronRight, ChevronDown, FileJson, Activity } from "lucide-react"
 import { cn } from "@/lib/utils"
 import { Markdown } from "@/components/ui/markdown"
 import { parseOpenAiChatCall } from "@/lib/wire-apis/openai-chat"
+import { deriveCallOutcome, hasOpenAiChatOutput } from "@/lib/call-outcome"
 import type {
   OpenAiChatChoice,
   OpenAiChatMessage,
@@ -519,12 +520,19 @@ function LogprobsPanel({ choice }: { choice: OpenAiChatChoice }) {
   )
 }
 
+function EmptyOutputNotice() {
+  return (
+    <div className="rounded border border-amber-200 bg-amber-50/60 px-3 py-2 text-[11px] text-amber-800 dark:border-amber-900/40 dark:bg-amber-900/10 dark:text-amber-300">
+      No valid output.
+    </div>
+  )
+}
+
 function ResponseCard({ response, ctx }: { response: OpenAiChatResponse; ctx?: OutputCtx }) {
-  if (response.choices.length === 0) {
-    return <div className="text-[11px] text-muted-foreground italic">No choices in response.</div>
-  }
+  if (response.choices.length === 0) return <EmptyOutputNotice />
   return (
     <div className="space-y-2">
+      {!hasOpenAiChatOutput(response) && <EmptyOutputNotice />}
       {response.choices.map((c, i) => (
         <ChoiceCard key={i} choice={c} ctx={ctx} />
       ))}
@@ -622,6 +630,13 @@ export function OpenAiChatCallView({
   hasRequestBody,
 }: OpenAiChatCallViewProps) {
   const call = useMemo(() => parseOpenAiChatCall(requestBody, responseBody), [requestBody, responseBody])
+  const outputState = useMemo(() => deriveCallOutcome({
+    is_stream: false,
+    status_code: null,
+    finish_reason: null,
+    wire_api: "openai-chat",
+    response_body: responseBody,
+  }).outputState, [responseBody])
   return (
     <>
       <section className="border-l-2 border-muted-foreground/30 pl-3">
@@ -643,7 +658,11 @@ export function OpenAiChatCallView({
         <div className="mb-2 text-[10px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-400">
           Output
         </div>
-        <ResponseCard response={call.response} />
+        {outputState === "unknown" ? (
+          <div className="text-[11px] text-muted-foreground italic">No response content.</div>
+        ) : (
+          <ResponseCard response={call.response} />
+        )}
       </section>
     </>
   )
@@ -655,6 +674,7 @@ export function OpenAiChatOutputBlocks({ response, ctx }: { response: OpenAiChat
   }
   return (
     <div className="space-y-2">
+      {!hasOpenAiChatOutput(response) && <EmptyOutputNotice />}
       {response.choices.map((c, i) => <ChoiceCard key={i} choice={c} ctx={ctx} />)}
     </div>
   )

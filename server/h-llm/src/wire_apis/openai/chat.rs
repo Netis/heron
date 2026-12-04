@@ -172,8 +172,9 @@ fn extract_response(resp: &HttpResponseData, resp_body: &ParsedJson) -> Response
 
 /// Walk Chat Completions SSE chunks in a single pass, accumulating both the
 /// numerical fields and the deltas needed to reconstruct a non-streaming
-/// `choices[0].message` response. Events with a non-empty `event_type` are
-/// Responses events and are silently skipped.
+/// `choices[0].message` response. Generic SSE messages may carry Chat chunks
+/// or errors; specific Responses event names are silently skipped.
+/// Errors are retained alongside any received deltas without inventing finish.
 ///
 /// Returns the `ResponseInfo` plus a body-bound `ParsedJson` cache built
 /// from the same synthetic `Value`. The string form is serialized once
@@ -201,44 +202,75 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
     let mut total_tokens: Option<u32> = None;
     let mut cache_read_input_tokens: Option<u32> = None;
     let mut saw_chunk = false;
+    let mut stream_error: Option<Value> = None;
 
     for event in events {
-        if !event.event_type.is_empty() {
-            continue; // Responses event, not ours
+        if !matches!(event.event_type.as_str(), "" | "message" | "error") {
+            continue; // Specific events from another wire API are not ours.
         }
         let data: Value = match serde_json::from_str::<Value>(&event.data) {
             Ok(v) if v.is_object() => v,
             _ => continue, // [DONE] sentinel or malformed
         };
-        saw_chunk = true;
+        if event.event_type != "error"
+            && data
+                .get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|kind| kind.starts_with("response."))
+        {
+            continue;
+        }
+        let is_error = event.event_type == "error"
+            || data.get("type").and_then(Value::as_str) == Some("error");
+        if let Some(error) = data.get("error").filter(|error| !error.is_null()) {
+            // Keep the actual error directly accessible as body.error.
+            stream_error = Some(error.clone());
+        } else if is_error {
+            stream_error = Some(data.clone());
+        }
+        if is_error {
+            continue;
+        }
 
         if response_id.is_none() {
             if let Some(id) = data.get("id").and_then(|v| v.as_str()) {
                 response_id = Some(id.to_string());
+                saw_chunk = true;
             }
         }
         if model.is_none() {
             if let Some(m) = data.get("model").and_then(|v| v.as_str()) {
                 model = Some(m.to_string());
+                saw_chunk = true;
             }
         }
 
         if let Some(choice) = data.get("choices").and_then(|c| c.get(0)) {
             if let Some(fr) = choice.get("finish_reason").and_then(|v| v.as_str()) {
                 finish_reason = Some(fr.to_string());
+                saw_chunk = true;
             }
             if let Some(delta) = choice.get("delta") {
+                // A role-only initial chunk is real Chat evidence even before
+                // content arrives; an empty or unknown delta is not.
+                if delta.get("role").and_then(Value::as_str).is_some() {
+                    saw_chunk = true;
+                }
                 if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
                     content.push_str(c);
+                    saw_chunk = true;
                 }
                 if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
                     reasoning_content.push_str(r);
+                    saw_chunk = true;
                 }
                 if let Some(r) = delta.get("reasoning").and_then(|v| v.as_str()) {
                     reasoning.push_str(r);
+                    saw_chunk = true;
                 }
                 if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
                     for tc in tcs {
+                        saw_chunk = true;
                         let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0);
                         let entry = tool_calls
                             .entry(idx)
@@ -297,11 +329,15 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
                             .and_then(|v| v.as_u64())
                             .map(|v| v as u32)
                     });
+                saw_chunk |= input_tokens.is_some()
+                    || output_tokens.is_some()
+                    || total_tokens.is_some()
+                    || cache_read_input_tokens.is_some();
             }
         }
     }
 
-    let synthetic = if saw_chunk {
+    let mut synthetic = if saw_chunk {
         Some(build_synthetic_body(
             model.as_deref(),
             &content,
@@ -317,6 +353,9 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
     } else {
         None
     };
+    if let Some(error) = stream_error {
+        synthetic.get_or_insert_with(|| json!({}))["error"] = error;
+    }
     let response_body = synthetic.as_ref().map(Value::to_string);
     let response_cache = ParsedJson::from_value(synthetic);
 
@@ -703,8 +742,8 @@ pub fn estimate_output_tokens(resp: &Value, est: &dyn TokenEstimator) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
     use h_protocol::net::FlowKey;
+    use std::net::IpAddr;
 
     fn make_sse(event_type: &str, data: &str) -> SseEventData {
         let ip: IpAddr = IpAddr::from([127, 0, 0, 1]);
@@ -902,6 +941,355 @@ mod tests {
     }
 
     #[test]
+    fn test_extract_sse_typed_error_preserves_full_payload_without_finish() {
+        let events = [make_sse(
+            "error",
+            r#"{"type":"error","code":"server_error","message":"synthetic failure","param":null,"sequence_number":7,"details":{"retryable":true}}"#,
+        )];
+        let (info, body) = extract_sse(&events);
+        let value = body.get().expect("received error must survive extraction");
+        assert_eq!(
+            value["error"],
+            json!({
+                "type": "error",
+                "code": "server_error",
+                "message": "synthetic failure",
+                "param": null,
+                "sequence_number": 7,
+                "details": {"retryable": true}
+            })
+        );
+        assert!(value.get("choices").is_none());
+        assert!(value.get("status").is_none());
+        assert!(info.finish_reason.is_none());
+        assert!(info.response_id.is_none());
+        assert!(info.model.is_none());
+        assert!(info.input_tokens.is_none());
+        assert!(info.output_tokens.is_none());
+        assert_eq!(
+            serde_json::from_str::<Value>(info.response_body.as_deref().unwrap()).unwrap(),
+            *value
+        );
+    }
+
+    #[test]
+    fn test_extract_sse_nested_error_is_directly_accessible_for_generic_events() {
+        // Wrapping the whole envelope as `error` would hide the actual error
+        // behind `error.error` and drop the UI's direct code/message lookup.
+        for event_type in ["", "message", "error"] {
+            let (info, body) = extract_sse(&[make_sse(
+                event_type,
+                r#"{"error":{"type":"server_error","code":"upstream_failed","message":"synthetic failure","param":null,"details":{"received":[1,2],"retryable":false}}}"#,
+            )]);
+            let value = body.get().expect("nested error must survive extraction");
+            assert_eq!(
+                value["error"],
+                json!({
+                    "type": "server_error",
+                    "code": "upstream_failed",
+                    "message": "synthetic failure",
+                    "param": null,
+                    "details": {"received": [1, 2], "retryable": false}
+                }),
+                "event_type={event_type:?}"
+            );
+            assert!(value.get("choices").is_none());
+            assert!(value.get("status").is_none());
+            assert!(info.finish_reason.is_none());
+            assert!(info.response_id.is_none());
+            assert!(info.model.is_none());
+            assert!(info.response_body.is_some());
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_flat_error_payload_type_is_used_for_generic_events() {
+        for event_type in ["", "message"] {
+            let (info, body) = extract_sse(&[make_sse(
+                event_type,
+                r#"{"type":"error","code":"server_error","message":"synthetic failure","sequence_number":9}"#,
+            )]);
+            let value = body.get().expect("generic error must survive extraction");
+            assert_eq!(
+                value["error"],
+                json!({
+                    "type": "error",
+                    "code": "server_error",
+                    "message": "synthetic failure",
+                    "sequence_number": 9
+                }),
+                "event_type={event_type:?}"
+            );
+            assert!(value.get("choices").is_none());
+            assert!(value.get("status").is_none());
+            assert!(info.finish_reason.is_none());
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_generic_message_keeps_chat_deltas_and_metadata() {
+        let events = [
+            make_sse(
+                "message",
+                r#"{"id":"chatcmpl-generic","model":"synthetic-model","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello"}}]}"#,
+            ),
+            make_sse(
+                "message",
+                r#"{"id":"chatcmpl-later","model":"later-model","choices":[{"index":0,"delta":{"content":" world"}}]}"#,
+            ),
+            make_sse(
+                "message",
+                r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+            ),
+            make_sse(
+                "message",
+                r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+            ),
+            make_sse("message", "[DONE]"),
+        ];
+        let (info, body) = extract_sse(&events);
+        let value = body.get().expect("generic message is a valid Chat event");
+        assert_eq!(info.response_id.as_deref(), Some("chatcmpl-generic"));
+        assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+        assert_eq!(info.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(info.input_tokens, Some(10));
+        assert_eq!(info.output_tokens, Some(5));
+        assert_eq!(info.total_tokens, Some(15));
+        assert_eq!(info.cache_read_input_tokens, Some(3));
+        assert_eq!(value["model"], "synthetic-model");
+        assert_eq!(value["choices"][0]["message"]["content"], "Hello world");
+        assert_eq!(value["choices"][0]["finish_reason"], "stop");
+        assert_eq!(value["usage"]["prompt_tokens"], 10);
+        assert_eq!(value["usage"]["completion_tokens"], 5);
+        assert_eq!(value["usage"]["total_tokens"], 15);
+        assert_eq!(value["usage"]["prompt_tokens_details"]["cached_tokens"], 3);
+        assert!(value.get("error").is_none());
+    }
+
+    #[test]
+    fn test_extract_sse_error_keeps_partial_text_reasoning_and_tool_calls() {
+        for error_event_type in ["error", "", "message"] {
+            let events = [
+                make_sse(
+                    "",
+                    r#"{"id":"chatcmpl-partial","model":"synthetic-model","choices":[{"index":0,"delta":{"content":"partial ","reasoning_content":"first ","reasoning":"step ","tool_calls":[{"index":0,"id":"call_partial","function":{"name":"lookup","arguments":"{\"city\":"}}]}}]}"#,
+                ),
+                make_sse(
+                    "",
+                    r#"{"choices":[{"index":0,"delta":{"content":"answer","reasoning_content":"thought","reasoning":"one","tool_calls":[{"index":0,"function":{"arguments":"\"synthetic"}},{"index":3,"id":"call_other","function":{"name":"other","arguments":"{\"x\":"}}]}}]}"#,
+                ),
+                make_sse(
+                    "",
+                    r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+                ),
+                make_sse(
+                    error_event_type,
+                    r#"{"error":{"type":"server_error","code":"stream_interrupted","message":"synthetic failure","details":{"retryable":true}}}"#,
+                ),
+                make_sse("", "[DONE]"),
+            ];
+            let (info, body) = extract_sse(&events);
+            let value = body.get().expect("received partial output must survive");
+            let message = &value["choices"][0]["message"];
+            assert_eq!(message["content"], "partial answer");
+            assert_eq!(message["reasoning_content"], "first thought");
+            assert_eq!(message["reasoning"], "step one");
+            assert_eq!(
+                message["tool_calls"],
+                json!([
+                    {"id":"call_partial","type":"function","function":{"name":"lookup","arguments":"{\"city\":\"synthetic"}},
+                    {"id":"call_other","type":"function","function":{"name":"other","arguments":"{\"x\":"}}
+                ])
+            );
+            assert_eq!(
+                value["error"],
+                json!({
+                    "type": "server_error",
+                    "code": "stream_interrupted",
+                    "message": "synthetic failure",
+                    "details": {"retryable": true}
+                }),
+                "event_type={error_event_type:?}"
+            );
+            assert_eq!(info.response_id.as_deref(), Some("chatcmpl-partial"));
+            assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+            assert_eq!(info.input_tokens, Some(10));
+            assert_eq!(info.output_tokens, Some(5));
+            assert_eq!(info.total_tokens, Some(15));
+            assert_eq!(info.cache_read_input_tokens, Some(3));
+            assert_eq!(value["usage"]["completion_tokens"], 5);
+            assert!(info.finish_reason.is_none());
+            assert!(value["choices"][0]["finish_reason"].is_null());
+            assert!(value.get("status").is_none());
+            assert_eq!(
+                serde_json::from_str::<Value>(info.response_body.as_deref().unwrap()).unwrap(),
+                *value
+            );
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_empty_and_unknown_objects_do_not_create_success_body() {
+        for event_type in ["", "message"] {
+            for payload in [
+                "{}",
+                r#"{"unknown":"synthetic"}"#,
+                r#"{"choices":[]}"#,
+                r#"{"choices":[{}]}"#,
+                r#"{"choices":[{"delta":{}}]}"#,
+                r#"{"usage":{}}"#,
+                r#"{"error":null}"#,
+                r#"{"type":"provider.unknown","message":"synthetic notice"}"#,
+            ] {
+                let (info, body) = extract_sse(&[make_sse(event_type, payload)]);
+                assert!(
+                    info.response_body.is_none(),
+                    "event_type={event_type:?}, payload={payload}"
+                );
+                assert!(body.get().is_none());
+                assert!(info.response_id.is_none());
+                assert!(info.model.is_none());
+                assert!(info.finish_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_done_and_malformed_payloads_do_not_create_body() {
+        for event_type in ["", "message"] {
+            let events = [
+                make_sse(event_type, "[DONE]"),
+                make_sse(event_type, "not JSON"),
+                make_sse(event_type, "null"),
+                make_sse(event_type, "[]"),
+                make_sse(event_type, "42"),
+            ];
+            let (info, body) = extract_sse(&events);
+            assert!(info.response_body.is_none());
+            assert!(info.finish_reason.is_none());
+            assert!(body.get().is_none());
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_responses_named_events_cannot_supply_chat_or_error() {
+        // Specific Responses names are authoritative even if the payload
+        // contains fields that could otherwise look like Chat or an error.
+        for event_type in [
+            "response.completed",
+            "response.failed",
+            "response.output_text.delta",
+        ] {
+            let (info, body) = extract_sse(&[make_sse(
+                event_type,
+                r#"{"type":"error","id":"resp-synthetic","model":"other-model","choices":[{"index":0,"delta":{"content":"wrong API"},"finish_reason":"stop"}],"usage":{"prompt_tokens":99},"error":{"code":"wrong_api","message":"synthetic failure"}}"#,
+            )]);
+            assert!(info.response_body.is_none(), "event_type={event_type}");
+            assert!(body.get().is_none());
+            assert!(info.response_id.is_none());
+            assert!(info.model.is_none());
+            assert!(info.finish_reason.is_none());
+            assert!(info.input_tokens.is_none());
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_error_does_not_replace_provider_finish_or_usage() {
+        for finish_reason in ["stop", "length", "tool_calls", "provider_custom"] {
+            for error_first in [false, true] {
+                let terminal = json!({
+                    "id": "chatcmpl-finished",
+                    "model": "synthetic-model",
+                    "choices": [{"index": 0, "delta": {"content": "received"}, "finish_reason": finish_reason}],
+                    "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_tokens_details": {"cached_tokens": 3}}
+                });
+                let error = make_sse(
+                    "error",
+                    r#"{"code":"server_error","message":"synthetic failure","param":null}"#,
+                );
+                let terminal = make_sse("", &terminal.to_string());
+                let mut events = if error_first {
+                    vec![error, terminal]
+                } else {
+                    vec![terminal, error]
+                };
+                events.push(make_sse(
+                    "",
+                    r#"{"id":"chatcmpl-later","model":"later-model","choices":[],"usage":{"prompt_tokens":99,"completion_tokens":88,"total_tokens":187}}"#,
+                ));
+                let (info, body) = extract_sse(&events);
+                let value = body.get().expect("provider result must survive");
+                assert_eq!(info.response_id.as_deref(), Some("chatcmpl-finished"));
+                assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+                assert_eq!(info.finish_reason.as_deref(), Some(finish_reason));
+                assert_eq!(info.input_tokens, Some(10));
+                assert_eq!(info.output_tokens, Some(5));
+                assert_eq!(info.total_tokens, Some(15));
+                assert_eq!(info.cache_read_input_tokens, Some(3));
+                assert_eq!(value["choices"][0]["message"]["content"], "received");
+                assert_eq!(value["choices"][0]["finish_reason"], finish_reason);
+                assert_eq!(
+                    value["error"],
+                    json!({"code":"server_error","message":"synthetic failure","param":null})
+                );
+                assert!(value.get("status").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_initial_role_and_identity_are_retained() {
+        for event_type in ["", "message"] {
+            for (payload, response_id, model) in [
+                (
+                    r#"{"choices":[{"index":0,"delta":{"role":"assistant"}}]}"#,
+                    None,
+                    None,
+                ),
+                (
+                    r#"{"id":"chatcmpl-metadata","model":"synthetic-model","choices":[]}"#,
+                    Some("chatcmpl-metadata"),
+                    Some("synthetic-model"),
+                ),
+                (r#"{"id":"chatcmpl-id"}"#, Some("chatcmpl-id"), None),
+                (
+                    r#"{"model":"synthetic-model"}"#,
+                    None,
+                    Some("synthetic-model"),
+                ),
+            ] {
+                let (info, body) = extract_sse(&[make_sse(event_type, payload)]);
+                assert!(
+                    info.response_body.is_some(),
+                    "event_type={event_type:?}, payload={payload}"
+                );
+                assert!(body.get().is_some());
+                assert_eq!(info.response_id.as_deref(), response_id);
+                assert_eq!(info.model.as_deref(), model);
+                assert!(info.finish_reason.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_usage_only_chunk_keeps_reported_counts() {
+        for event_type in ["", "message"] {
+            let (info, body) = extract_sse(&[make_sse(
+                event_type,
+                r#"{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15,"prompt_tokens_details":{"cached_tokens":3}}}"#,
+            )]);
+            assert_eq!(info.input_tokens, Some(10));
+            assert_eq!(info.output_tokens, Some(5));
+            assert_eq!(info.total_tokens, Some(15));
+            assert_eq!(info.cache_read_input_tokens, Some(3));
+            assert!(info.finish_reason.is_none());
+            assert!(info.response_id.is_none());
+            assert!(info.model.is_none());
+            assert_eq!(body.get().unwrap()["usage"]["prompt_tokens"], 10);
+        }
+    }
+
+    #[test]
     fn test_synthetic_body_includes_usage() {
         let events = vec![
             make_sse(
@@ -1065,8 +1453,16 @@ mod tests {
         };
         let cache = ParsedJson::from_bytes(resp.body.clone());
         let info = extract_response(&resp, &cache);
-        assert_eq!(info.input_tokens, Some(309), "should extract input_tokens from Anthropic-style usage");
-        assert_eq!(info.output_tokens, Some(37), "should extract output_tokens from Anthropic-style usage");
+        assert_eq!(
+            info.input_tokens,
+            Some(309),
+            "should extract input_tokens from Anthropic-style usage"
+        );
+        assert_eq!(
+            info.output_tokens,
+            Some(37),
+            "should extract output_tokens from Anthropic-style usage"
+        );
     }
 
     #[test]
@@ -1103,8 +1499,16 @@ mod tests {
         };
         let cache = ParsedJson::from_bytes(resp.body.clone());
         let info = extract_response(&resp, &cache);
-        assert_eq!(info.input_tokens, Some(10), "OpenAI prompt_tokens must win over Anthropic input_tokens");
-        assert_eq!(info.output_tokens, Some(5), "OpenAI completion_tokens must win over Anthropic output_tokens");
+        assert_eq!(
+            info.input_tokens,
+            Some(10),
+            "OpenAI prompt_tokens must win over Anthropic input_tokens"
+        );
+        assert_eq!(
+            info.output_tokens,
+            Some(5),
+            "OpenAI completion_tokens must win over Anthropic output_tokens"
+        );
     }
 
     #[test]
@@ -1125,8 +1529,16 @@ mod tests {
             ),
         ];
         let (info, _body) = extract_sse(&events);
-        assert_eq!(info.input_tokens, Some(309), "should extract input_tokens from Anthropic-style usage in SSE");
-        assert_eq!(info.output_tokens, Some(37), "should extract output_tokens from Anthropic-style usage in SSE");
+        assert_eq!(
+            info.input_tokens,
+            Some(309),
+            "should extract input_tokens from Anthropic-style usage in SSE"
+        );
+        assert_eq!(
+            info.output_tokens,
+            Some(37),
+            "should extract output_tokens from Anthropic-style usage in SSE"
+        );
     }
 
     #[test]
