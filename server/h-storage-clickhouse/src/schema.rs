@@ -262,6 +262,8 @@ pub(crate) async fn init(backend: &ClickHouseBackend) -> Result<()> {
     // a divergent SQL JSON heuristic. The paced worker fills remaining NULLs.
     backend.exec("ALTER TABLE spans ADD COLUMN IF NOT EXISTS tokens_estimated Nullable(Bool) DEFAULT NULL").await?;
 
+    crate::pairing::create_schema(backend).await?;
+
     info!(database = %backend.database, "clickhouse storage tables initialized");
     Ok(())
 }

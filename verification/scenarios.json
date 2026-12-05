@@ -90,6 +90,63 @@
       ]
     },
     {
+      "id": "CLICKHOUSE-PAIR-VERSION-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Metadata updates preserve authoritative source versions even if the source clock is ahead.",
+      "invariant": "Each changed row receives a strictly greater version; exhausted versions fail explicitly and unrelated metadata remains intact.",
+      "verification": [
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-INDEX-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Pairing reads a time-ordered versioned candidate index with recoverable recent-window backfill.",
+      "invariant": "All source versions are mirrored; latest rows are selected before role filtering. Rebuilt indexes and widened windows recover coverage on Atomic and Ordinary, including MV gaps and legacy zero-ID readiness; unchanged generations reuse readiness after restart. Retention uses end time, and recurring scans do not grow with unrelated old history.",
+      "verification": [
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-PAGING-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Paged pairing preserves complete fingerprint clusters and existing classifier semantics.",
+      "invariant": "Equal-time keys and transitive clusters survive page boundaries; overlap catches late unmatched members. Resource exhaustion fails explicitly before incomplete groups are written.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-REPAIR-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Partial metadata batches replay the durable original group and patches after failure or restart.",
+      "invariant": "Already-tagged and out-of-window members remain in pending repair; fresh rows preserve unrelated metadata, missing rows stay deleted, and exact targets avoid gratuitous writes.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "PAIR-SWEEPER-HOOK-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-storage",
+      "requirement": "A backend-owned pairing sweep can replace the shared fallback without changing shutdown and checkpoint behavior.",
+      "invariant": "Handled sweeps bypass legacy queries and hook errors propagate without fallback; other backends retain their existing path.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
       "id": "AGLAKE-RETRY-413-001",
       "tier": 0,
       "priority": "P0",
@@ -215,7 +272,7 @@
       "tier": 1,
       "priority": "P0",
       "module": "heron",
-      "requirement": "capture → parse → llm → turn → metrics → storage runs end to end.",
+      "requirement": "capture \u2192 parse \u2192 llm \u2192 turn \u2192 metrics \u2192 storage runs end to end.",
       "invariant": "A synthesized input produces the expected stored rows.",
       "verification": [
         "e2e"

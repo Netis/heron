@@ -20,6 +20,11 @@ mod exchanges;
 #[cfg(test)]
 mod it;
 mod metrics;
+mod pairing;
+mod pairing_groups;
+mod pairing_repair;
+#[cfg(test)]
+mod pairing_tests;
 #[cfg(test)]
 mod query_tests;
 mod retention;
@@ -68,6 +73,10 @@ pub struct ClickHouseBackend {
     /// When true, `apply_retention` follows each DELETE with `OPTIMIZE FINAL`.
     pub(crate) optimize_on_sweep: bool,
     pub(crate) summary_worker: summary::SummaryWorker,
+    pub(crate) pairing_gate: tokio::sync::Mutex<()>,
+    pub(crate) pairing_limits: pairing::Limits,
+    #[cfg(test)]
+    pub(crate) pairing_faults: pairing_tests::Faults,
 }
 
 impl ClickHouseBackend {
@@ -89,6 +98,10 @@ impl ClickHouseBackend {
             database: config.database.clone(),
             optimize_on_sweep: config.optimize_on_sweep,
             summary_worker: summary::SummaryWorker::default(),
+            pairing_gate: tokio::sync::Mutex::new(()),
+            pairing_limits: pairing::Limits::default(),
+            #[cfg(test)]
+            pairing_faults: pairing_tests::Faults::default(),
         })
     }
 }
@@ -255,6 +268,16 @@ impl StorageBackend for ClickHouseBackend {
 
     async fn apply_retention(&self, policy: RetentionPolicy) -> Result<RetentionReport> {
         ClickHouseBackend::apply_retention(self, policy).await
+    }
+
+    async fn sweep_pair_window(
+        &self,
+        start_us: i64,
+        end_us: i64,
+    ) -> Result<Option<h_storage::pair_sweeper::SweepStats>> {
+        ClickHouseBackend::sweep_pair_window(self, start_us, end_us)
+            .await
+            .map(Some)
     }
 
     async fn query_pair_candidates(

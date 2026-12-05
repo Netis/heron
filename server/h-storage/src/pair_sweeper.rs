@@ -157,6 +157,9 @@ pub async fn sweep_once(
 ) -> h_common::error::Result<SweepStats> {
     let now_us = chrono::Utc::now().timestamp_micros();
     let start_us = now_us - (lookback.as_micros() as i64);
+    if let Some(stats) = storage.sweep_pair_window(start_us, now_us).await? {
+        return Ok(stats);
+    }
     let candidates = storage.query_pair_candidates(start_us, now_us).await?;
     let candidates_scanned = candidates.len();
     let groups = group_all(&candidates);
@@ -218,6 +221,8 @@ mod tests {
     #[derive(Default)]
     struct StubStorage {
         candidates: Vec<PairCandidate>,
+        hook_mode: u8,
+        hook_bounds: StdMutex<Option<(i64, i64)>>,
         updates: StdMutex<HashMap<String, serde_json::Value>>,
         pause_after_first: bool,
         first_written: Notify,
@@ -390,6 +395,20 @@ mod tests {
         async fn apply_retention(&self, _: RetentionPolicy) -> Result<RetentionReport> {
             Ok(RetentionReport::default())
         }
+        async fn sweep_pair_window(&self, start: i64, end: i64) -> Result<Option<SweepStats>> {
+            *self.hook_bounds.lock().unwrap() = Some((start, end));
+            match self.hook_mode {
+                1 => Ok(Some(SweepStats {
+                    candidates_scanned: 7,
+                    pairs_assigned: 2,
+                    turns_tagged: 5,
+                })),
+                2 => Err(h_common::error::AppError::Storage(
+                    "synthetic backend sweep failure".into(),
+                )),
+                _ => Ok(None),
+            }
+        }
         async fn query_pair_candidates(&self, _: i64, _: i64) -> Result<Vec<PairCandidate>> {
             self.sweeps.fetch_add(1, Ordering::SeqCst);
             self.sweep_started.notify_one();
@@ -441,6 +460,43 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    // @scenario PAIR-SWEEPER-HOOK-001 unit
+    #[tokio::test]
+    async fn backend_hook_returns_stats_with_one_fixed_window() {
+        let backend = Arc::new(StubStorage {
+            hook_mode: 1,
+            ..Default::default()
+        });
+        let storage: Arc<dyn StorageBackend> = backend.clone();
+        let result = sweep_once(&storage, Duration::from_secs(37)).await.unwrap();
+        assert_eq!(
+            result,
+            SweepStats {
+                candidates_scanned: 7,
+                pairs_assigned: 2,
+                turns_tagged: 5
+            }
+        );
+        let (start, end) = backend.hook_bounds.lock().unwrap().unwrap();
+        assert_eq!(end - start, 37_000_000);
+        assert_eq!(backend.sweeps.load(Ordering::SeqCst), 0);
+        assert!(backend.updates.lock().unwrap().is_empty());
+    }
+
+    // @scenario PAIR-SWEEPER-HOOK-001 unit
+    #[tokio::test]
+    async fn backend_hook_error_never_falls_back_to_legacy_discovery() {
+        let backend = Arc::new(StubStorage {
+            hook_mode: 2,
+            candidates: matched_pair(),
+            ..Default::default()
+        });
+        let storage: Arc<dyn StorageBackend> = backend.clone();
+        assert!(sweep_once(&storage, Duration::from_secs(37)).await.is_err());
+        assert_eq!(backend.sweeps.load(Ordering::SeqCst), 0);
+        assert!(backend.updates.lock().unwrap().is_empty());
     }
 
     fn cand(id: &str, sid: &str, start: i64, end: i64, view: &str) -> PairCandidate {

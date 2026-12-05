@@ -193,6 +193,17 @@ pub trait StorageBackend: Send + Sync {
     // `h_turn::pair_all` over the projection. For each pair it writes a
     // JSON patch into both turns' `metadata` field.
 
+    /// Optional backend-owned bounded sweep for the fixed `[start_us, end_us)`
+    /// window. `None` retains the shared classifier/update path. Errors propagate
+    /// without falling back: a failed backend sweep may already have writes.
+    async fn sweep_pair_window(
+        &self,
+        _start_us: i64,
+        _end_us: i64,
+    ) -> Result<Option<crate::pair_sweeper::SweepStats>> {
+        Ok(None)
+    }
+
     /// Return a minimal projection of `agent_turns` rows in
     /// `[start_us, end_us)` suitable for `h_turn::pair_all`. Rows whose
     /// `metadata` already carries `proxy.role` are excluded — once a turn
