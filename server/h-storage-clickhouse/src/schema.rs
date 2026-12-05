@@ -67,7 +67,8 @@ CREATE TABLE IF NOT EXISTS spans (
     process_pid       Nullable(UInt32),
     process_comm      Nullable(String),
     process_exe       Nullable(String),
-    kind              String DEFAULT 'llm'
+    kind              String DEFAULT 'llm',
+    tokens_estimated          Nullable(Bool) DEFAULT NULL
 ) ENGINE = MergeTree ORDER BY (request_time, id)
 ";
 
@@ -256,6 +257,10 @@ pub(crate) async fn init(backend: &ClickHouseBackend) -> Result<()> {
     for ddl in CREATE_TABLES {
         backend.exec(ddl).await?;
     }
+
+    // NULL is intentional: old/legacy writers need the exact Rust helper, not
+    // a divergent SQL JSON heuristic. The paced worker fills remaining NULLs.
+    backend.exec("ALTER TABLE spans ADD COLUMN IF NOT EXISTS tokens_estimated Nullable(Bool) DEFAULT NULL").await?;
 
     info!(database = %backend.database, "clickhouse storage tables initialized");
     Ok(())

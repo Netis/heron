@@ -66,6 +66,30 @@
       ]
     },
     {
+      "id": "CLICKHOUSE-LIST-SUMMARY-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Call lists use exact persisted token-estimation summaries and preserve compatible legacy results.",
+      "invariant": "Summarized pages never request response bodies; unknown values retain the shared Rust usage rules and complete detail bodies. Legacy NULLs are filled in paced, bounded, resumable batches.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-TOPOLOGY-BOUNDED-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Topology streams minimal trace records, resolves endpoints in time-pruned batches and enforces an aggregation budget.",
+      "invariant": "Cross-batch inbound and outbound multiplicities preserve the complete graph; budget exhaustion returns an explicit error.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
       "id": "AGLAKE-RETRY-413-001",
       "tier": 0,
       "priority": "P0",
