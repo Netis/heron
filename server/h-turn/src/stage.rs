@@ -220,6 +220,8 @@ mod tests {
         }
     }
 
+    include!("stage_longrun_tests.rs");
+
     #[tokio::test]
     async fn single_shard_produces_turn() {
         let (shard_tx, shard_rx) = mpsc::channel::<TurnShardInput>(16);

@@ -77,6 +77,7 @@ Indexes:
 
 - **Performance metrics in requests table**: `ttft_ms` and `e2e_latency_ms` are computed at write time for fast single-record queries. Per-call Token Throughput can be derived: `output_tokens / (complete_time - response_time)` (tokens/s).
 - **Full body storage**: `request_body` and `response_body` store complete JSON. For streaming responses, `response_body` contains the concatenated final content.
+- **ClickHouse token-estimate summary**: `spans.tokens_estimated` is an additive `Nullable(Bool)` projection computed with the shared Rust token-estimation helper. New writes always set it; `NULL` marks legacy rows awaiting a paced, resumable backfill. List queries select the summary without `response_body` and hydrate only legacy unknowns when needed. The complete body columns remain available to detail and export reads.
 - **Headers storage**: `request_headers` and `response_headers` store complete HTTP headers as JSON arrays of `[key, value]` pairs, preserving order and allowing duplicate keys. Rate limit info, request IDs, processing time, etc. can be queried from stored headers without top-level extraction.
 - **`response_id`**: Wire API's response/message ID (e.g., OpenAI `chatcmpl-xxx`, Anthropic `msg_xxx`). Promoted to top-level for fast cross-referencing with vendor logs.
 
@@ -132,7 +133,13 @@ Indexes:
 
 - **`status`** (`VARCHAR NOT NULL`) — Two values only: `complete` (a wire-level terminal landed before finalize) or `incomplete` (idle timeout, pcap EOF, server shutdown, or connection RST mid-stream). The wire-level reason — `end_turn`, `max_tokens`, `refusal`, etc. — lives in `final_finish_reason`. Older databases written when the column carried `length` / `failed` / `cancelled` are upgraded in place on init: `length → complete`, `failed`/`cancelled → incomplete`. The wire reason for those legacy rows is unrecoverable.
 - **`final_finish_reason`** (`VARCHAR`, nullable) — Raw `finish_reason` of the call that closed this turn. Same vocabulary as `spans.finish_reason` (per `wire_api`); same migration caveat for rows pre-dating the raw-string refactor.
-- **`span_ids`** carries the ordered child UUIDs inline so detail reads can issue a single `SELECT ... FROM spans WHERE id IN (?, ?, ...)` follow-up. See `query_trace_spans` in `h-storage-duckdb/src/turns.rs` for the canonical pattern. Storing this list inline is the project's chosen alternative to a relational JOIN.
+- **`span_ids`** carries the ordered child UUIDs inline so detail reads can issue a single `SELECT ... FROM spans WHERE id IN (?, ?, ...)` follow-up. `start_time` is the first child's exact request timestamp; child IDs retain request-time order with stable same-time ties. ClickHouse topology uses that timestamp together with the first child ID for time-pruned endpoint lookup. See `query_trace_spans` in `h-storage-duckdb/src/turns.rs` for the canonical pattern. Storing this list inline is the project's chosen alternative to a relational JOIN.
+
+### ClickHouse pairing projections
+
+`trace_pair_candidates` is a narrow `ReplacingMergeTree(_version)` keyed by `(start_time, turn_id)`. The materialized view copies every inserted trace version, including its current proxy role and unchanged source version. Reads resolve the latest version before filtering the role, so unmerged paired versions cannot expose an older unpaired row. `start_time` and `turn_id` are immutable for a trace.
+
+`trace_pair_index_state` records initialization object identities, fixed time bounds and acknowledged backfill progress. `trace_pair_repairs` records each unfinished group's original member IDs, time context and exact metadata patches before any member update. Both are versioned internal maintenance tables; complete authoritative rows remain in `traces`. End-time retention removes expired candidate versions before authoritative traces under the same maintenance gate.
 
 ---
 

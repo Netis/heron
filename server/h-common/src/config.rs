@@ -741,12 +741,34 @@ pub const LEGACY_AGLAKE_BACKEND: &str = "sglake";
 pub struct DuckDbConfig {
     #[serde(default = "default_duckdb_path")]
     pub path: String,
+    /// DuckDB worker threads. None preserves DuckDB's automatic sizing.
+    #[serde(default)]
+    pub threads: Option<usize>,
+    /// Memory budget for the shared database instance, in decimal MB.
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    /// Number of pooled query connections (writers share the same instance).
+    #[serde(default)]
+    pub read_pool_size: Option<usize>,
+    /// Let DuckDB's allocator purge unused pages in the background, where supported.
+    /// None preserves DuckDB's default allocator policy.
+    #[serde(default)]
+    pub allocator_background_threads: Option<bool>,
+    /// Persist records to a local segmented journal before asynchronous indexing.
+    /// Requires an on-disk database and explicit journal-directory lifecycle management.
+    #[serde(default)]
+    pub journal: bool,
 }
 
 impl Default for DuckDbConfig {
     fn default() -> Self {
         Self {
             path: default_duckdb_path(),
+            threads: None,
+            memory_limit_mb: None,
+            read_pool_size: None,
+            allocator_background_threads: None,
+            journal: false,
         }
     }
 }
@@ -3453,5 +3475,29 @@ mod phase2_tests {
                 .any(|i| matches!(i, ConfigIssue::PcapDumpRetentionNoRules { .. })),
             "did not expect PcapDumpRetentionNoRules when dump disabled, got {issues:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod resource_config_tests {
+    use super::*;
+    #[test]
+    fn duckdb_resource_limits_survive_config_loading() {
+        let cfg = AppConfig::from_toml(
+            r#"[storage.duckdb]
+path = ":memory:"
+threads = 1
+memory_limit_mb = 256
+read_pool_size = 1
+allocator_background_threads = true
+journal = true
+"#,
+        );
+        let json = serde_json::to_value(cfg.storage.duckdb).unwrap();
+        assert_eq!(json["threads"], 1);
+        assert_eq!(json["memory_limit_mb"], 256);
+        assert_eq!(json["read_pool_size"], 1);
+        assert_eq!(json["allocator_background_threads"], true);
+        assert_eq!(json["journal"], true);
     }
 }

@@ -170,3 +170,52 @@ async fn count_failure_propagates_as_error() {
         "count failure must not become a zero-row report"
     );
 }
+
+// @scenario CLICKHOUSE-PAIR-INDEX-001 integration
+#[tokio::test]
+async fn pairing_candidate_retention_failure_stops_before_authoritative_delete() {
+    let mock = Mock::start();
+    mock.fail_on("ALTER TABLE trace_pair_candidates DELETE");
+    let policy = RetentionPolicy {
+        traces_before: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+        ..Default::default()
+    };
+    assert!(test_backend(&mock, false)
+        .apply_retention(policy)
+        .await
+        .is_err());
+    let statements = mock.sql();
+    assert!(statements
+        .contains("end_time < fromUnixTimestamp64Micro(1000000) SETTINGS mutations_sync=1"));
+    assert!(!statements.contains("DELETE FROM traces"));
+    assert!(!statements.contains("SELECT count() FROM traces"));
+}
+
+// @scenario CLICKHOUSE-PAIR-INDEX-001 integration
+#[tokio::test]
+async fn pairing_candidate_cleanup_precedes_traces_and_optional_optimize() {
+    let mock = Mock::start();
+    mock.set_count("traces", 2);
+    let policy = RetentionPolicy {
+        traces_before: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+        ..Default::default()
+    };
+    let report = test_backend(&mock, true)
+        .apply_retention(policy)
+        .await
+        .unwrap();
+    assert_eq!(
+        report.total(),
+        2,
+        "auxiliary rows must not change public counts"
+    );
+    let statements = mock.sql();
+    assert!(
+        statements
+            .find("ALTER TABLE trace_pair_candidates DELETE")
+            .unwrap()
+            < statements.find("DELETE FROM traces").unwrap()
+    );
+    assert!(statements.contains("OPTIMIZE TABLE trace_pair_candidates FINAL"));
+    assert!(statements.contains("OPTIMIZE TABLE traces FINAL"));
+}

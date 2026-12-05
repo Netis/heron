@@ -501,8 +501,8 @@ impl DuckDbBackend {
                     }
                 }
             }
-            let user_map = extract_full_text_batch(&conn, ExtractKind::User, &need_user);
-            let asst_map = extract_full_text_batch(&conn, ExtractKind::Assistant, &need_assistant);
+            let user_map = extract_full_text_batch(&conn, ExtractKind::User, &need_user)?;
+            let asst_map = extract_full_text_batch(&conn, ExtractKind::Assistant, &need_assistant)?;
 
             let mut items: Vec<SessionTraceItem> = Vec::with_capacity(fetched.len());
             for t in fetched {
@@ -606,12 +606,7 @@ mod tests {
         DuckDbBackend::open(":memory:").unwrap()
     }
 
-    fn sample_turn(
-        turn_id: &str,
-        session_id: &str,
-        agent_kind: &str,
-        start_us: i64,
-    ) -> Trace {
+    fn sample_turn(turn_id: &str, session_id: &str, agent_kind: &str, start_us: i64) -> Trace {
         Trace {
             source_id: String::new(),
             turn_id: turn_id.into(),
@@ -686,7 +681,10 @@ mod tests {
         };
         let page_single = backend.query_sessions(&query_single).await.unwrap();
         assert_eq!(page_single.items.len(), 2);
-        assert!(page_single.items.iter().all(|s| s.agent_kind == "claude-cli"));
+        assert!(page_single
+            .items
+            .iter()
+            .all(|s| s.agent_kind == "claude-cli"));
 
         // Multiple kinds → union. (The bug: a raw-CSV exact-match returns 0 here.)
         let query_multi = SessionListQuery {
@@ -698,7 +696,11 @@ mod tests {
         };
         let page_multi = backend.query_sessions(&query_multi).await.unwrap();
         assert_eq!(page_multi.items.len(), 3);
-        let kinds: Vec<_> = page_multi.items.iter().map(|s| s.agent_kind.as_str()).collect();
+        let kinds: Vec<_> = page_multi
+            .items
+            .iter()
+            .map(|s| s.agent_kind.as_str())
+            .collect();
         assert!(kinds.contains(&"claude-cli") && kinds.contains(&"codex-cli"));
         assert!(!kinds.contains(&"openclaw"));
 
@@ -711,6 +713,14 @@ mod tests {
             cursor: None,
             page_size: 100,
         };
-        assert_eq!(backend.query_sessions(&query_all).await.unwrap().items.len(), 4);
+        assert_eq!(
+            backend
+                .query_sessions(&query_all)
+                .await
+                .unwrap()
+                .items
+                .len(),
+            4
+        );
     }
 }

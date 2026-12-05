@@ -489,7 +489,7 @@ mod tests {
     #[test]
     fn is_turn_terminal_openai_responses_uses_body_only_check() {
         let wires = crate::wire_apis::build_default_wire_api_registry();
-        let resp_terminal = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
+        let resp_terminal = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
         let mut c = call(wa::OPENAI_RESPONSES, None, Some(resp_terminal));
         assert!(HermesProfile.is_turn_terminal(&c.ctx(), &wires));
         c.set_response_body(

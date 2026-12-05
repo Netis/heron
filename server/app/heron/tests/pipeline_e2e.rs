@@ -16,8 +16,6 @@ use duckdb::Connection;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
-use heron::create_backend;
-use heron::Pipeline;
 use h_capture::{CaptureSource, PcapFileSource};
 use h_common::config::{
     CaptureSourceConfig, DuckDbConfig, PipelineDef, RetentionConfig, StorageConfig,
@@ -25,6 +23,8 @@ use h_common::config::{
 };
 use h_common::internal_metrics::{Metric, MetricsSystem};
 use h_llm::wire_apis as wa;
+use heron::create_backend;
+use heron::Pipeline;
 
 fn fixture(name: &str) -> Option<PathBuf> {
     // Corpus first (the committed, git-LFS fixtures CI pulls), then the legacy
@@ -54,6 +54,7 @@ fn build_storage_config(db_path: &str) -> StorageConfig {
         backend: "duckdb".into(),
         duckdb: DuckDbConfig {
             path: db_path.into(),
+            ..Default::default()
         },
         sink: StorageSinkConfig::default(),
         retention: RetentionConfig::default(),
@@ -406,7 +407,9 @@ async fn two_pcaps_isolated_but_metrics_merged() {
         "expected 2 distinct source_ids in llm_metrics, got {source_ids:?}"
     );
     assert!(
-        source_ids.iter().any(|s| s == "claude-cli-anthropic-stream"),
+        source_ids
+            .iter()
+            .any(|s| s == "claude-cli-anthropic-stream"),
         "expected 'claude-cli-anthropic-stream' source_id, got {source_ids:?}"
     );
     assert!(
@@ -445,7 +448,10 @@ async fn all_corpus_fixtures_reach_storage() {
     let metrics = count(&conn, "llm_metrics");
     eprintln!("all-corpus rows: calls={calls} turns={turns} metrics={metrics}");
 
-    assert!(calls >= fixtures.len() as i64, "expected >=1 span per fixture, got {calls}");
+    assert!(
+        calls >= fixtures.len() as i64,
+        "expected >=1 span per fixture, got {calls}"
+    );
     assert!(turns >= 1, "expected >=1 trace, got {turns}");
 
     // Every fixture is a distinct source_id, and each must land in llm_metrics

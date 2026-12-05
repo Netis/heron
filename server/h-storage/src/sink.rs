@@ -71,6 +71,7 @@ pub fn spawn_storage_sink_stage(
     metrics: MetricsWorker,
 ) -> JoinHandle<()> {
     let flush_interval = Duration::from_millis(config.flush_interval_ms);
+    let durable = backend.durable_ingestion();
 
     // One BufferMetrics per entity so operators can see which stream dominates
     // in the storage line. flush_errors stays shared — it's near-zero in
@@ -140,7 +141,8 @@ pub fn spawn_storage_sink_stage(
         config.batch_size,
         flush_interval,
         Some(calls_buf_metrics),
-    );
+    )
+    .fail_on_error(durable);
     let calls_task = tokio::spawn(async move {
         calls_buffer
             .run(move |batch| {
@@ -157,7 +159,8 @@ pub fn spawn_storage_sink_stage(
         config.batch_size,
         flush_interval,
         Some(turns_buf_metrics),
-    );
+    )
+    .fail_on_error(durable);
     let turns_task = tokio::spawn(async move {
         turns_buffer
             .run(move |batch| {
@@ -174,7 +177,8 @@ pub fn spawn_storage_sink_stage(
         config.batch_size,
         flush_interval,
         Some(metrics_buf_metrics),
-    );
+    )
+    .fail_on_error(durable);
     let metrics_task = tokio::spawn(async move {
         metrics_buffer
             .run(move |batch: Vec<LlmMetricsBatch>| {
@@ -189,10 +193,7 @@ pub fn spawn_storage_sink_stage(
                     wide.push(item.metric);
                     finish.extend(item.finish_metrics);
                 }
-                async move {
-                    b.write_metrics(wide).await?;
-                    b.write_finish_metrics(finish).await
-                }
+                async move { b.write_metric_batch(wide, finish).await }
             })
             .await;
     });
@@ -205,12 +206,16 @@ pub fn spawn_storage_sink_stage(
         config.batch_size,
         flush_interval,
         Some(exch_buf_metrics),
-    );
+    )
+    .fail_on_error(durable);
     let exch_task = tokio::spawn(async move {
         exch_buffer
             .run(move |batch| {
                 let b = exch_storage.clone();
-                let batch = batch.into_iter().map(|x| cap_exchange(x, &body_cap)).collect();
+                let batch = batch
+                    .into_iter()
+                    .map(|x| cap_exchange(x, &body_cap))
+                    .collect();
                 async move { b.write_exchanges(batch).await }
             })
             .await;
@@ -220,18 +225,21 @@ pub fn spawn_storage_sink_stage(
         // Propagate inner-task panics by unwrapping join errors — otherwise
         // the outer task would exit cleanly and hide the failure from
         // supervise().
-        let (ru, rc, rt, rm, re) = tokio::join!(
-            calls_unwrap,
-            calls_task,
-            turns_task,
-            metrics_task,
-            exch_task
-        );
-        ru.expect("storage_sink: calls unwrap task panicked");
-        rc.expect("storage_sink: calls writer panicked");
-        rt.expect("storage_sink: turns writer panicked");
-        rm.expect("storage_sink: metrics writer panicked");
-        re.expect("storage_sink: exchanges writer panicked");
+        // Dropping any wrapper aborts its sibling task, so a failed durable
+        // append reaches the supervisor without waiting for source EOF.
+        use tokio_util::task::AbortOnDropHandle;
+        tokio::try_join!(
+            AbortOnDropHandle::new(calls_unwrap),
+            AbortOnDropHandle::new(calls_task),
+            AbortOnDropHandle::new(turns_task),
+            AbortOnDropHandle::new(metrics_task),
+            AbortOnDropHandle::new(exch_task),
+        )
+        .expect("storage_sink: writer task failed");
+        backend
+            .flush_pending()
+            .await
+            .expect("storage_sink: durable index did not drain");
     })
 }
 
@@ -239,21 +247,26 @@ pub fn spawn_storage_sink_stage(
 mod tests {
     use super::*;
     use crate::query::{
-        AgentActivityPoint, AgentActivityQuery, AgentKindSummary, AgentSummaryQuery, SpanDetail,
-        SpansPage, SpansQuery, DistinctAgentKindsQuery, DistinctFinishReason,
-        FinishReasonTimeseries, FinishReasonsQuery, HttpExchangeDetail, HttpExchangesPage,
-        HttpExchangesQuery, MetricsModelRow, MetricsModelsQuery, MetricsSummaryQuery,
-        MetricsSummaryRow, MetricsTimeseriesQuery, MetricsTimeseriesRow, ServiceRow, ServicesQuery,
-        ServicesTopology, ServicesTopologyQuery, SessionDetail, SessionListQuery, SessionTracesPage,
-        SessionTracesQuery, SessionsPage, TraceSpanItem, TraceDetail, TracesPage, TracesQuery,
+        AgentActivityPoint, AgentActivityQuery, AgentKindSummary, AgentSummaryQuery,
+        DistinctAgentKindsQuery, DistinctFinishReason, FinishReasonTimeseries, FinishReasonsQuery,
+        HttpExchangeDetail, HttpExchangesPage, HttpExchangesQuery, MetricsModelRow,
+        MetricsModelsQuery, MetricsSummaryQuery, MetricsSummaryRow, MetricsTimeseriesQuery,
+        MetricsTimeseriesRow, ServiceRow, ServicesQuery, ServicesTopology, ServicesTopologyQuery,
+        SessionDetail, SessionListQuery, SessionTracesPage, SessionTracesQuery, SessionsPage,
+        SpanDetail, SpansPage, SpansQuery, TraceDetail, TraceSpanItem, TracesPage, TracesQuery,
     };
     use async_trait::async_trait;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::sync::Arc;
     use h_common::error::Result;
     use h_common::internal_metrics::MetricsSystem;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
 
+    #[derive(Default)]
     struct CountingBackend {
+        durable: bool,
+        fail_write: bool,
+        fail_drain: bool,
+        drains: Arc<AtomicUsize>,
         calls: Arc<AtomicUsize>,
         turns: Arc<AtomicUsize>,
         metrics: Arc<AtomicUsize>,
@@ -262,10 +275,27 @@ mod tests {
 
     #[async_trait]
     impl StorageBackend for CountingBackend {
+        fn durable_ingestion(&self) -> bool {
+            self.durable
+        }
+        async fn flush_pending(&self) -> Result<()> {
+            self.drains.fetch_add(1, Ordering::SeqCst);
+            if self.fail_drain {
+                return Err(h_common::error::AppError::Storage(
+                    "synthetic index failure".into(),
+                ));
+            }
+            Ok(())
+        }
         async fn init(&self) -> Result<()> {
             Ok(())
         }
         async fn write_spans(&self, batch: Vec<LlmCall>) -> Result<()> {
+            if self.fail_write {
+                return Err(h_common::error::AppError::Storage(
+                    "synthetic append failure".into(),
+                ));
+            }
             self.calls.fetch_add(batch.len(), Ordering::SeqCst);
             Ok(())
         }
@@ -445,6 +475,7 @@ mod tests {
             turns: Arc::new(AtomicUsize::new(0)),
             metrics: Arc::new(AtomicUsize::new(0)),
             exchanges: Arc::new(AtomicUsize::new(0)),
+            ..Default::default()
         };
         let (calls_count, turns_count, metrics_count, exchanges_count) = (
             counts.calls.clone(),
@@ -508,6 +539,113 @@ mod tests {
         assert_eq!(exchanges_count.load(Ordering::SeqCst), 3);
     }
 
+    // @scenario STORAGE-DRAIN-001 fault
+    #[tokio::test]
+    async fn durable_sink_propagates_append_failure_before_source_eof() {
+        let backend = Arc::new(CountingBackend {
+            durable: true,
+            fail_write: true,
+            ..Default::default()
+        });
+        let (calls_tx, calls_rx) = mpsc::channel(2);
+        let (turns_tx, turns_rx) = mpsc::channel(2);
+        let (metrics_tx, metrics_rx) = mpsc::channel(2);
+        let (exch_tx, exch_rx) = mpsc::channel(2);
+        let mut system = MetricsSystem::new();
+        let worker = system.register_worker(
+            "storage_sink",
+            &[
+                Metric::StorageBufferedCalls,
+                Metric::StorageBufferedTurns,
+                Metric::StorageBufferedMetrics,
+                Metric::StorageBufferedHttpExchanges,
+                Metric::StorageFlushedCalls,
+                Metric::StorageFlushedTurns,
+                Metric::StorageFlushedMetrics,
+                Metric::StorageFlushedHttpExchanges,
+                Metric::StorageFlushErrors,
+            ],
+        );
+        let _service = system.start();
+        let handle = spawn_storage_sink_stage(
+            StorageSinkConfig {
+                batch_size: 1,
+                ..Default::default()
+            },
+            calls_rx,
+            turns_rx,
+            metrics_rx,
+            exch_rx,
+            backend.clone(),
+            worker,
+        );
+        calls_tx.send(Arc::new(dummy_call(0))).await.unwrap();
+        let failed = tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+            .await
+            .expect("a failed append must reach supervision while producers remain open");
+        assert!(failed.unwrap_err().is_panic());
+        assert_eq!(backend.drains.load(Ordering::SeqCst), 0);
+        drop((calls_tx, turns_tx, metrics_tx, exch_tx));
+    }
+
+    // @scenario STORAGE-DRAIN-001 fault
+    #[tokio::test]
+    async fn durable_sink_drains_after_writes_and_surfaces_index_failure() {
+        let backend = Arc::new(CountingBackend {
+            durable: true,
+            fail_drain: true,
+            ..Default::default()
+        });
+        let (calls_tx, calls_rx) = mpsc::channel(2);
+        let (turns_tx, turns_rx) = mpsc::channel(2);
+        let (metrics_tx, metrics_rx) = mpsc::channel(2);
+        let (exch_tx, exch_rx) = mpsc::channel(2);
+        let mut system = MetricsSystem::new();
+        let worker = system.register_worker(
+            "storage_sink",
+            &[
+                Metric::StorageBufferedCalls,
+                Metric::StorageBufferedTurns,
+                Metric::StorageBufferedMetrics,
+                Metric::StorageBufferedHttpExchanges,
+                Metric::StorageFlushedCalls,
+                Metric::StorageFlushedTurns,
+                Metric::StorageFlushedMetrics,
+                Metric::StorageFlushedHttpExchanges,
+                Metric::StorageFlushErrors,
+            ],
+        );
+        let _service = system.start();
+        let handle = spawn_storage_sink_stage(
+            StorageSinkConfig {
+                batch_size: 4,
+                ..Default::default()
+            },
+            calls_rx,
+            turns_rx,
+            metrics_rx,
+            exch_rx,
+            backend.clone(),
+            worker,
+        );
+        calls_tx.send(Arc::new(dummy_call(0))).await.unwrap();
+        assert_eq!(backend.drains.load(Ordering::SeqCst), 0);
+        drop((calls_tx, turns_tx, metrics_tx, exch_tx));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(2), handle)
+                .await
+                .unwrap()
+                .unwrap_err()
+                .is_panic()
+        );
+        assert_eq!(
+            backend.calls.load(Ordering::SeqCst),
+            1,
+            "final writer batch precedes index drain"
+        );
+        assert_eq!(backend.drains.load(Ordering::SeqCst), 1);
+    }
+
     fn small_cap() -> BodyCapConfig {
         BodyCapConfig {
             enabled: true,
@@ -558,10 +696,10 @@ mod tests {
 
     fn dummy_exchange(i: usize) -> HttpExchange {
         use bytes::Bytes;
-        use std::net::IpAddr;
-        use std::sync::Arc;
         use h_protocol::model::{HttpRequestData, HttpResponseData};
         use h_protocol::net::FlowKey;
+        use std::net::IpAddr;
+        use std::sync::Arc;
         let client_ip: IpAddr = "127.0.0.1".parse().unwrap();
         let server_ip: IpAddr = "127.0.0.1".parse().unwrap();
         let request = Arc::new(HttpRequestData {
@@ -598,9 +736,9 @@ mod tests {
     }
 
     fn dummy_call(i: usize) -> LlmCall {
-        use std::net::IpAddr;
         use h_llm::model::ApiType;
         use h_llm::wire_apis as wa;
+        use std::net::IpAddr;
         LlmCall {
             source_id: String::new(),
             id: format!("c-{i}"),

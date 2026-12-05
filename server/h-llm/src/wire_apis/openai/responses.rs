@@ -11,6 +11,7 @@
 //! consumers always see the full output.
 
 use serde_json::Value;
+use std::collections::HashMap;
 
 use h_protocol::model::{HttpRequestData, HttpResponseData, SseEventData};
 
@@ -138,6 +139,51 @@ fn extract_response(resp: &HttpResponseData, resp_body: &ParsedJson) -> Response
     }
 }
 
+// Sparse indexes avoid allocating attacker-controlled output/content indexes.
+#[derive(Default)]
+struct StreamOutputItem {
+    value: Value,
+    parts: std::collections::BTreeMap<(&'static str, u64), Value>,
+    complete: bool,
+}
+
+impl StreamOutputItem {
+    fn snapshot(value: Value, complete: bool) -> Self {
+        let mut item = Self {
+            value,
+            complete,
+            ..Self::default()
+        };
+        for field in ["content", "summary"] {
+            if let Some(parts) = item.value.get(field).and_then(Value::as_array) {
+                for (index, part) in parts.iter().enumerate() {
+                    if part.is_object() {
+                        item.parts.insert((field, index as u64), part.clone());
+                    } else {
+                        tracing::warn!(field, index, "ignoring malformed Responses content part");
+                    }
+                }
+            }
+        }
+        item
+    }
+
+    fn into_value(mut self) -> Value {
+        for field in ["content", "summary"] {
+            let parts: Vec<Value> = self
+                .parts
+                .iter()
+                .filter(|((name, _), _)| *name == field)
+                .map(|(_, value)| value.clone())
+                .collect();
+            if !parts.is_empty() {
+                self.value[field] = Value::Array(parts);
+            }
+        }
+        self.value
+    }
+}
+
 fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
     let mut model: Option<String> = None;
     let mut finish_reason: Option<String> = None;
@@ -149,19 +195,28 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
     // end for storage. The same `Value` is handed to `body` so downstream
     // readers get it without a String->Value round-trip.
     let mut response_value: Option<Value> = None;
+    let mut stream_error: Option<Value> = None;
     let mut response_id: Option<String> = None;
     // Codex streams output items via response.output_item.done; the terminal
     // response.completed often carries an empty `output` array. Accumulate
     // here and graft into the final body below.
-    let mut output_items: Vec<Value> = Vec::new();
+    let mut output_items: std::collections::BTreeMap<u64, StreamOutputItem> =
+        std::collections::BTreeMap::new();
+    let mut output_ids: HashMap<String, u64> = HashMap::new();
 
     for event in events {
-        match event.event_type.as_str() {
+        let data: Value = match serde_json::from_str(&event.data) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        // SSE permits a generic event name; Responses carries its type in JSON.
+        // An explicit SSE name remains authoritative when both are present.
+        let event_type = match event.event_type.as_str() {
+            "" | "message" => data.get("type").and_then(Value::as_str).unwrap_or(""),
+            explicit => explicit,
+        };
+        match event_type {
             "response.created" => {
-                let data: Value = match serde_json::from_str(&event.data) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
                 if let Some(response) = data.get("response") {
                     if response_id.is_none() {
                         if let Some(id) = response.get("id").and_then(|v| v.as_str()) {
@@ -175,20 +230,113 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
                     }
                 }
             }
-            "response.output_item.done" => {
-                let data: Value = match serde_json::from_str(&event.data) {
-                    Ok(v) => v,
-                    Err(_) => continue,
-                };
-                if let Some(item) = data.get("item") {
-                    output_items.push(item.clone());
+            "response.output_item.added" | "response.output_item.done" => {
+                if let Some(item) = data.get("item").filter(|value| value.is_object()) {
+                    let item_id = item.get("id").and_then(Value::as_str).map(str::to_owned);
+                    let index = data
+                        .get("output_index")
+                        .and_then(Value::as_u64)
+                        .or_else(|| item_id.as_ref().and_then(|id| output_ids.get(id).copied()))
+                        .unwrap_or_else(|| {
+                            output_items
+                                .last_key_value()
+                                .map_or(0, |(index, _)| index.saturating_add(1))
+                        });
+                    if let Some(id) = item_id {
+                        output_ids.insert(id, index);
+                    }
+                    output_items.insert(
+                        index,
+                        StreamOutputItem::snapshot(item.clone(), event_type.ends_with(".done")),
+                    );
                 }
             }
-            "response.completed" => {
-                let data: Value = match serde_json::from_str(&event.data) {
-                    Ok(v) => v,
-                    Err(_) => continue,
+            "response.output_text.delta"
+            | "response.output_text.done"
+            | "response.reasoning_text.delta"
+            | "response.reasoning_text.done"
+            | "response.reasoning_summary_text.delta"
+            | "response.reasoning_summary_text.done"
+            | "response.function_call_arguments.delta"
+            | "response.function_call_arguments.done"
+            | "response.custom_tool_call_input.delta"
+            | "response.custom_tool_call_input.done" => {
+                let index = data
+                    .get("output_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                let arguments = event_type.starts_with("response.function_call_arguments.");
+                let custom_input = event_type.starts_with("response.custom_tool_call_input.");
+                let reasoning = event_type.starts_with("response.reasoning_");
+                let item = output_items.entry(index).or_insert_with(|| {
+                    let value = if arguments {
+                        serde_json::json!({"type":"function_call","arguments":""})
+                    } else if custom_input {
+                        serde_json::json!({"type":"custom_tool_call","input":""})
+                    } else if reasoning {
+                        serde_json::json!({"type":"reasoning"})
+                    } else {
+                        serde_json::json!({"type":"message","role":"assistant"})
+                    };
+                    StreamOutputItem::snapshot(value, false)
+                });
+                if item.complete {
+                    continue;
+                }
+                if let Some(id) = data.get("item_id").and_then(Value::as_str) {
+                    output_ids.insert(id.to_owned(), index);
+                    item.value["id"] = Value::String(id.to_string());
+                }
+                let done = event_type.ends_with(".done");
+                let field = if arguments {
+                    "arguments"
+                } else if custom_input {
+                    "input"
+                } else {
+                    "text"
                 };
+                let Some(text) = data
+                    .get(if done { field } else { "delta" })
+                    .and_then(Value::as_str)
+                else {
+                    continue;
+                };
+                let target = if arguments || custom_input {
+                    &mut item.value
+                } else {
+                    let summary = event_type.starts_with("response.reasoning_summary_text.");
+                    let index = data
+                        .get(if summary {
+                            "summary_index"
+                        } else {
+                            "content_index"
+                        })
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let kind = if summary {
+                        "summary_text"
+                    } else if reasoning {
+                        "reasoning_text"
+                    } else {
+                        "output_text"
+                    };
+                    item.parts
+                        .entry((if summary { "summary" } else { "content" }, index))
+                        .or_insert_with(|| serde_json::json!({"type":kind,"text":""}))
+                };
+                if done {
+                    target[field] = Value::String(text.to_string());
+                } else if let Some(Value::String(accumulated)) = target.get_mut(field) {
+                    accumulated.push_str(text);
+                } else {
+                    target[field] = Value::String(text.to_string());
+                }
+            }
+            "response.completed"
+            | "response.failed"
+            | "response.incomplete"
+            | "response.cancelled"
+            | "response.done" => {
                 if let Some(response) = data.get("response") {
                     if let Some(id) = response.get("id").and_then(|v| v.as_str()) {
                         response_id = Some(id.to_string());
@@ -218,26 +366,50 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
                         }
                     }
 
-                    // Graft accumulated items into the response object when
-                    // the wire copy is missing or empty (codex behavior);
-                    // otherwise preserve the wire copy verbatim.
-                    let mut response_obj = response.clone();
-                    let needs_graft = response_obj
-                        .get("output")
-                        .and_then(|o| o.as_array())
-                        .map(|a| a.is_empty())
-                        .unwrap_or(true);
-                    if needs_graft && !output_items.is_empty() {
-                        if let Some(map) = response_obj.as_object_mut() {
-                            map.insert("output".to_string(), Value::Array(output_items.clone()));
-                        }
-                    }
-                    response_value = Some(response_obj);
+                    response_value = Some(response.clone());
                 }
             }
-            // Anything else (including untyped Chat-style chunks) is not ours.
+            "error" => {
+                // Keep the complete event as fallback evidence, without
+                // assigning a response status or overriding a terminal body.
+                stream_error = Some(data.clone());
+            }
+            // Unknown payloads are not Responses events.
             _ => {}
         }
+    }
+
+    let output_items: Vec<Value> = output_items
+        .into_values()
+        .map(StreamOutputItem::into_value)
+        .collect();
+    if let Some(response) = response_value.as_mut() {
+        // Some gateways send the final output exclusively in item events.
+        let needs_graft = response
+            .get("output")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty);
+        if needs_graft && !output_items.is_empty() && response.is_object() {
+            response["output"] = Value::Array(output_items);
+        }
+    } else if !output_items.is_empty() || stream_error.is_some() {
+        // A partial snapshot preserves received data without inventing success.
+        let mut partial = serde_json::Map::new();
+        partial.insert("output".into(), Value::Array(output_items));
+        if let Some(error) = stream_error {
+            partial.insert("error".into(), error);
+        }
+        if let Some(id) = response_id.as_ref() {
+            partial.insert("id".into(), Value::String(id.clone()));
+        }
+        if let Some(name) = model.as_ref() {
+            partial.insert("model".into(), Value::String(name.clone()));
+        }
+        response_value = Some(Value::Object(partial));
+        tracing::warn!(
+            events = events.len(),
+            "Responses stream missing terminal event; retaining received data"
+        );
     }
 
     let response_body = response_value.as_ref().map(Value::to_string);
@@ -264,7 +436,8 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
 /// (e.g., `function_call`, `custom_tool_call`, `local_shell_call`, MCP
 /// variants) means the agent will execute a tool and re-POST → not terminal.
 /// `message` items count as the final answer; `reasoning` is ignored.
-/// Return true iff at least one `message` is present and no `*_call` is.
+/// Return true only for an observed `completed` status with at least one
+/// `message` and no `*_call`. Partial snapshots never complete a turn.
 ///
 /// Used by both `CodexCliProfile` and `GenericProfile` (openai-responses
 /// branch) — the OpenAI Responses protocol always sets `status: "completed"`
@@ -288,6 +461,10 @@ pub fn body_has_terminal_message_only(response_body: Option<&str>) -> bool {
 /// `Value`-input sibling of `body_has_terminal_message_only`. Used by
 /// `AgentProfile::is_turn_terminal` overrides on the parse-once hot path.
 pub fn body_has_terminal_message_only_value(resp: &Value) -> bool {
+    // Partial assembled output is useful evidence, not a completed agent turn.
+    if resp.get("status").and_then(Value::as_str) != Some("completed") {
+        return false;
+    }
     let Some(output) = resp.get("output").and_then(|o| o.as_array()) else {
         return false;
     };
@@ -680,7 +857,7 @@ mod terminal_helper_tests {
 
     #[test]
     fn terminal_when_output_only_has_message() {
-        let body = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"#;
+        let body = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}]}"#;
         assert!(body_has_terminal_message_only(Some(body)));
     }
 
@@ -715,8 +892,8 @@ mod terminal_helper_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
     use h_protocol::net::FlowKey;
+    use std::net::IpAddr;
 
     fn make_sse(event_type: &str, data: &str) -> SseEventData {
         let ip: IpAddr = IpAddr::from([127, 0, 0, 1]);
@@ -765,6 +942,420 @@ mod tests {
             .map(|i| i.get("type").and_then(|t| t.as_str()).unwrap_or(""))
             .collect();
         assert_eq!(types, vec!["reasoning", "message"]);
+    }
+
+    #[test]
+    fn test_generic_event_types_use_responses_payload_type() {
+        // Removing the payload-type fallback loses every field despite
+        // complete, valid Responses data being present on the wire.
+        for event_type in ["", "message"] {
+            let events = vec![
+                make_sse(
+                    event_type,
+                    r#"{"type":"response.created","response":{"id":"resp_generic","model":"synthetic-model","status":"in_progress"}}"#,
+                ),
+                make_sse(
+                    event_type,
+                    r#"{"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]}}"#,
+                ),
+                make_sse(
+                    event_type,
+                    r#"{"type":"response.completed","response":{"id":"resp_generic","model":"synthetic-model","status":"completed","output":[],"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#,
+                ),
+            ];
+            let (info, body) = extract_sse(&events);
+            assert_eq!(
+                info.finish_reason.as_deref(),
+                Some("completed"),
+                "event_type={event_type:?}"
+            );
+            assert_eq!(info.response_id.as_deref(), Some("resp_generic"));
+            assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+            assert_eq!(info.input_tokens, Some(3));
+            assert_eq!(info.output_tokens, Some(2));
+            assert_eq!(info.total_tokens, Some(5));
+            assert_eq!(
+                body.get().unwrap()["output"][0]["content"][0]["text"],
+                "synthetic answer"
+            );
+            assert!(info.response_body.is_some());
+        }
+    }
+
+    #[test]
+    fn test_error_event_only_preserves_payload_without_inventing_status() {
+        let error = r#"{"type":"error","code":"server_error","message":"synthetic failure","param":null,"sequence_number":7}"#;
+        for event_type in ["error", "", "message"] {
+            let (info, body) = extract_sse(&[make_sse(event_type, error)]);
+            let value = body.get().expect("received error must survive extraction");
+            assert_eq!(
+                value["error"],
+                serde_json::json!({
+                    "type":"error", "code":"server_error", "message":"synthetic failure",
+                    "param":null, "sequence_number":7
+                })
+            );
+            assert!(info.response_body.is_some());
+            assert!(info.finish_reason.is_none());
+            assert!(value.get("status").is_none());
+            assert!(!body_has_terminal_message_only_value(value));
+        }
+    }
+
+    // @scenario LLM-STREAM-EVIDENCE-001 unit
+    #[test]
+    fn test_error_event_preserves_partial_output_and_identity() {
+        for event_type in ["error", "", "message"] {
+            let events = vec![
+                make_sse(
+                    "response.created",
+                    r#"{"response":{"id":"resp_error","model":"synthetic-model","status":"in_progress"}}"#,
+                ),
+                make_sse(
+                    "response.output_text.delta",
+                    r#"{"output_index":0,"content_index":0,"delta":"partial"}"#,
+                ),
+                make_sse(
+                    event_type,
+                    r#"{"type":"error","code":"server_error","message":"synthetic failure","param":null,"sequence_number":9}"#,
+                ),
+            ];
+            let (info, body) = extract_sse(&events);
+            let value = body.get().expect("partial response must survive an error");
+            assert_eq!(value["id"], "resp_error");
+            assert_eq!(value["model"], "synthetic-model");
+            assert_eq!(value["output"][0]["content"][0]["text"], "partial");
+            assert_eq!(
+                value["error"],
+                serde_json::json!({
+                    "type":"error", "code":"server_error", "message":"synthetic failure",
+                    "param":null, "sequence_number":9
+                })
+            );
+            assert_eq!(info.response_id.as_deref(), Some("resp_error"));
+            assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+            assert!(info.finish_reason.is_none());
+            assert!(value.get("status").is_none());
+        }
+    }
+
+    #[test]
+    fn test_error_event_does_not_override_authoritative_terminal() {
+        for error_first in [false, true] {
+            let error = make_sse(
+                "error",
+                r#"{"type":"error","code":"server_error","message":"synthetic failure","sequence_number":1}"#,
+            );
+            let terminal = make_sse(
+                "response.completed",
+                r#"{"response":{"id":"resp_success","status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"complete"}]}]}}"#,
+            );
+            let events = if error_first {
+                vec![error, terminal]
+            } else {
+                vec![terminal, error]
+            };
+            let (info, body) = extract_sse(&events);
+            let value = body.get().unwrap();
+            assert_eq!(info.finish_reason.as_deref(), Some("completed"));
+            assert_eq!(value["id"], "resp_success");
+            assert_eq!(value["output"][0]["content"][0]["text"], "complete");
+            assert!(value.get("error").is_none());
+        }
+    }
+
+    #[test]
+    fn test_unknown_error_like_payload_does_not_become_response() {
+        for event_type in ["provider.unknown", "", "message"] {
+            let (info, body) = extract_sse(&[make_sse(
+                event_type,
+                r#"{"type":"provider.unknown","code":"server_error","message":"synthetic failure"}"#,
+            )]);
+            assert!(info.response_body.is_none());
+            assert!(info.finish_reason.is_none());
+            assert!(body.get().is_none());
+        }
+    }
+
+    #[test]
+    fn test_failed_terminal_keeps_response_and_error() {
+        let events = vec![make_sse(
+            "response.failed",
+            r#"{"type":"response.failed","response":{"id":"resp_failed","model":"synthetic-model","status":"failed","output":[],"error":{"code":"server_error","message":"synthetic failure"}}}"#,
+        )];
+        let (info, body) = extract_sse(&events);
+        assert_eq!(info.finish_reason.as_deref(), Some("failed"));
+        assert_eq!(info.response_id.as_deref(), Some("resp_failed"));
+        assert_eq!(body.get().unwrap()["error"]["code"], "server_error");
+        assert!(info.response_body.is_some());
+    }
+
+    #[test]
+    fn test_incomplete_terminal_keeps_response_and_usage() {
+        let events = vec![make_sse(
+            "response.incomplete",
+            r#"{"type":"response.incomplete","response":{"id":"resp_incomplete","model":"synthetic-model","status":"incomplete","output":[],"incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}}"#,
+        )];
+        let (info, body) = extract_sse(&events);
+        assert_eq!(info.finish_reason.as_deref(), Some("incomplete"));
+        assert_eq!(info.output_tokens, Some(2));
+        assert_eq!(
+            body.get().unwrap()["incomplete_details"]["reason"],
+            "max_output_tokens"
+        );
+        assert!(info.response_body.is_some());
+    }
+
+    #[test]
+    fn test_specific_event_type_takes_precedence_over_payload_type() {
+        let events = vec![make_sse(
+            "response.completed",
+            r#"{"type":"response.failed","response":{"id":"resp_typed","status":"completed","output":[]}}"#,
+        )];
+        let (info, _) = extract_sse(&events);
+        assert_eq!(info.finish_reason.as_deref(), Some("completed"));
+        assert!(info.response_body.is_some());
+    }
+
+    #[test]
+    fn test_done_after_terminal_does_not_discard_response() {
+        let events = vec![
+            make_sse(
+                "response.completed",
+                r#"{"response":{"id":"resp_done","status":"completed","output":[]}}"#,
+            ),
+            make_sse("", "[DONE]"),
+        ];
+        let (info, _) = extract_sse(&events);
+        assert_eq!(info.finish_reason.as_deref(), Some("completed"));
+        assert_eq!(info.response_id.as_deref(), Some("resp_done"));
+        assert!(info.response_body.is_some());
+    }
+
+    // @scenario LLM-STREAM-EVIDENCE-001 unit
+    #[test]
+    fn test_done_without_terminal_does_not_invent_completion() {
+        let events = vec![
+            make_sse(
+                "response.output_item.done",
+                r#"{"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}"#,
+            ),
+            make_sse("", "[DONE]"),
+        ];
+        let (info, body) = extract_sse(&events);
+        assert!(info.finish_reason.is_none());
+        assert!(info.response_body.is_some());
+        assert!(body.get().unwrap().get("status").is_none());
+    }
+
+    #[test]
+    fn test_done_and_cancelled_terminal_keep_response() {
+        for (event_type, status) in [
+            ("response.done", "completed"),
+            ("response.cancelled", "cancelled"),
+        ] {
+            let data =
+                serde_json::json!({"response":{"id":"resp_terminal","status":status,"output":[]}});
+            let (info, body) = extract_sse(&[make_sse(event_type, &data.to_string())]);
+            assert_eq!(info.finish_reason.as_deref(), Some(status));
+            assert_eq!(body.get().unwrap()["id"], "resp_terminal");
+        }
+    }
+
+    #[test]
+    fn test_partial_output_is_retained_without_fabricating_finish() {
+        let events = vec![make_sse(
+            "response.output_item.done",
+            r#"{"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial answer"}]}}"#,
+        )];
+        let (info, body) = extract_sse(&events);
+        assert!(info.finish_reason.is_none());
+        let value = body
+            .get()
+            .expect("received output must survive a missing terminal");
+        assert_eq!(value["output"][0]["content"][0]["text"], "partial answer");
+        assert!(
+            value.get("status").is_none(),
+            "capture must not invent provider completion"
+        );
+    }
+
+    #[test]
+    fn test_partial_message_never_closes_a_turn() {
+        let events = vec![make_sse(
+            "response.output_item.done",
+            r#"{"item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"partial"}]}}"#,
+        )];
+        let (_, body) = extract_sse(&events);
+        assert!(
+            !body_has_terminal_message_only_value(body.get().unwrap()),
+            "received partial output is not evidence of completion"
+        );
+        assert!(!body_has_terminal_message_only(Some(
+            r#"{"status":"in_progress","output":[{"type":"message"}]}"#
+        )));
+    }
+
+    #[test]
+    fn test_delta_only_output_survives_without_terminal_or_item_done() {
+        let events = vec![
+            make_sse(
+                "response.output_item.added",
+                r#"{"output_index":0,"item":{"id":"msg_partial","type":"message","role":"assistant","content":[]}}"#,
+            ),
+            make_sse(
+                "response.output_text.delta",
+                r#"{"output_index":0,"content_index":0,"delta":"你"}"#,
+            ),
+            make_sse(
+                "response.output_text.delta",
+                r#"{"output_index":0,"content_index":0,"delta":"好"}"#,
+            ),
+            make_sse(
+                "response.output_item.added",
+                r#"{"output_index":1,"item":{"id":"call_partial","type":"function_call","name":"f","arguments":""}}"#,
+            ),
+            make_sse(
+                "response.function_call_arguments.delta",
+                r#"{"output_index":1,"delta":"{\"x\":"}"#,
+            ),
+        ];
+        let (info, body) = extract_sse(&events);
+        let body = body
+            .get()
+            .expect("already received deltas must survive missing terminal");
+        assert_eq!(body["output"][0]["content"][0]["text"], "你好");
+        assert_eq!(body["output"][1]["arguments"], "{\"x\":");
+        assert!(info.finish_reason.is_none());
+        assert!(body.get("status").is_none());
+    }
+
+    #[test]
+    fn test_custom_tool_input_survives_missing_terminal_and_item_snapshot() {
+        for added in [false, true] {
+            let mut events = vec![];
+            if added {
+                events.push(make_sse("response.output_item.added", r#"{"output_index":0,"item":{"id":"tool","type":"custom_tool_call","input":""}}"#));
+            }
+            events.push(make_sse(
+                "response.custom_tool_call_input.delta",
+                r#"{"output_index":0,"item_id":"tool","delta":"已收到工具输入"}"#,
+            ));
+            let (info, body) = extract_sse(&events);
+            assert_eq!(
+                body.get().expect("captured tool input must survive")["output"][0]["input"],
+                "已收到工具输入"
+            );
+            assert!(info.finish_reason.is_none());
+            events.push(make_sse(
+                "response.custom_tool_call_input.done",
+                r#"{"output_index":0,"item_id":"tool","input":"完整输入"}"#,
+            ));
+            let (_, body) = extract_sse(&events);
+            let item = &body.get().unwrap()["output"][0];
+            assert_eq!(item["type"], "custom_tool_call");
+            assert_eq!(item["input"], "完整输入");
+            assert!(body.get().unwrap().get("status").is_none());
+        }
+    }
+
+    #[test]
+    fn test_malformed_content_parts_cannot_panic_on_delta() {
+        for bad in [
+            serde_json::json!("bad"),
+            serde_json::json!(3),
+            serde_json::json!([]),
+            Value::Null,
+        ] {
+            let mut item = serde_json::json!({"type":"message","content":[]});
+            item["content"] = serde_json::json!([bad]);
+            let events = vec![
+                make_sse(
+                    "response.output_item.added",
+                    &serde_json::json!({"output_index":0,"item":item}).to_string(),
+                ),
+                make_sse(
+                    "response.output_text.delta",
+                    r#"{"output_index":0,"content_index":0,"delta":"recovered"}"#,
+                ),
+            ];
+            let (_, body) = extract_sse(&events);
+            assert_eq!(
+                body.get().unwrap()["output"][0]["content"][0]["text"],
+                "recovered"
+            );
+        }
+    }
+
+    #[test]
+    fn test_delta_item_id_matches_done_without_index() {
+        let events = vec![
+            make_sse(
+                "response.output_text.delta",
+                r#"{"output_index":0,"item_id":"m","content_index":0,"delta":"partial"}"#,
+            ),
+            make_sse(
+                "response.output_item.done",
+                r#"{"item":{"id":"m","type":"message","content":[{"type":"output_text","text":"final"}]}}"#,
+            ),
+        ];
+        let (_, body) = extract_sse(&events);
+        let output = body.get().unwrap()["output"].as_array().unwrap();
+        assert_eq!(
+            output.len(),
+            1,
+            "delta skeleton and final item have one identity"
+        );
+        assert_eq!(output[0]["content"][0]["text"], "final");
+    }
+
+    #[test]
+    fn test_missing_output_index_matches_item_ids_before_appending() {
+        let events = vec![
+            make_sse(
+                "response.output_item.added",
+                r#"{"item":{"id":"a","type":"message","content":[]}}"#,
+            ),
+            make_sse(
+                "response.output_item.added",
+                r#"{"item":{"id":"b","type":"function_call","arguments":""}}"#,
+            ),
+            make_sse(
+                "response.output_item.done",
+                r#"{"item":{"id":"a","type":"message","content":[{"type":"output_text","text":"final"}]}}"#,
+            ),
+        ];
+        let (_, body) = extract_sse(&events);
+        let output = body.get().unwrap()["output"].as_array().unwrap();
+        assert_eq!(output.len(), 2);
+        assert_eq!(output[0]["content"][0]["text"], "final");
+        assert_eq!(output[1]["id"], "b");
+    }
+
+    #[test]
+    fn test_done_item_replaces_deltas_without_duplicate_output() {
+        let events = vec![
+            make_sse(
+                "response.output_item.added",
+                r#"{"output_index":0,"item":{"id":"msg","type":"message","role":"assistant","content":[]}}"#,
+            ),
+            make_sse(
+                "response.output_text.delta",
+                r#"{"output_index":0,"content_index":0,"delta":"partial"}"#,
+            ),
+            make_sse(
+                "response.output_item.done",
+                r#"{"output_index":0,"item":{"id":"msg","type":"message","role":"assistant","content":[{"type":"output_text","text":"final"}]}}"#,
+            ),
+            make_sse(
+                "response.completed",
+                r#"{"response":{"status":"completed","output":[]}}"#,
+            ),
+        ];
+        let (_, body) = extract_sse(&events);
+        let output = body.get().unwrap()["output"].as_array().unwrap();
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0]["content"][0]["text"], "final");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use h_metrics::model::{LlmFinishMetric, LlmMetric};
 use h_protocol::HttpExchange;
 use h_turn::Trace;
 
-use h_storage::convert::headers_to_json;
+use h_storage::convert::{derive_tokens_estimated, headers_to_json};
 
 #[derive(Row, Serialize, Deserialize)]
 pub(crate) struct CallRow {
@@ -61,10 +61,14 @@ pub(crate) struct CallRow {
     /// column is forward-looking for wire-visible tool spans. Tail field to
     /// match the `spans` table column order (and the DuckDB layout).
     pub kind: String,
+    /// NULL marks a pre-summary legacy write; current writers always send Some.
+    pub tokens_estimated: Option<bool>,
 }
 
 impl From<LlmCall> for CallRow {
     fn from(c: LlmCall) -> Self {
+        let tokens_estimated =
+            derive_tokens_estimated(c.input_tokens, c.output_tokens, c.response_body.as_deref());
         CallRow {
             id: c.id,
             source_id: c.source_id,
@@ -106,6 +110,7 @@ impl From<LlmCall> for CallRow {
             process_comm: c.process.as_ref().map(|p| p.comm.clone()),
             process_exe: c.process.as_ref().and_then(|p| p.exe.clone()),
             kind: "llm".into(),
+            tokens_estimated: Some(tokens_estimated),
         }
     }
 }

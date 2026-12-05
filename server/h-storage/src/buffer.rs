@@ -38,6 +38,7 @@ pub struct WriteBuffer<T> {
     flush_interval: Duration,
     metrics: Option<BufferMetrics>,
     err_throttle: ThrottledWarn,
+    fatal_errors: bool,
 }
 
 impl<T: Send + 'static> WriteBuffer<T> {
@@ -56,7 +57,14 @@ impl<T: Send + 'static> WriteBuffer<T> {
             flush_interval,
             metrics,
             err_throttle: ThrottledWarn::new(FLUSH_ERR_WARN_THROTTLE),
+            fatal_errors: false,
         }
+    }
+
+    /// Stop the supervised pipeline if a durable-ingestion acknowledgement fails.
+    pub fn fail_on_error(mut self, enabled: bool) -> Self {
+        self.fatal_errors = enabled;
+        self
     }
 
     /// Run the buffer loop. Calls `flush_fn` with each batch.
@@ -139,6 +147,9 @@ impl<T: Send + 'static> WriteBuffer<T> {
                 // backend itself idempotent/durable if needed.
                 if let Some(ref m) = self.metrics {
                     m.errors.inc();
+                }
+                if self.fatal_errors {
+                    panic!("durable storage ingestion failed for {entity}: {e}");
                 }
                 if let Some(suppressed) = self.err_throttle.tick() {
                     if suppressed > 0 {
@@ -306,6 +317,31 @@ mod tests {
 
         drop(tx);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn durable_failure_stops_without_accepting_the_next_batch() {
+        let (tx, rx) = mpsc::channel::<i32>(4);
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let seen = attempts.clone();
+        let task = tokio::spawn(async move {
+            WriteBuffer::new("durable-test", rx, 1, Duration::from_secs(60), None)
+                .fail_on_error(true)
+                .run(move |_| {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        Err(h_common::error::AppError::Storage(
+                            "synthetic durable failure".into(),
+                        ))
+                    }
+                })
+                .await;
+        });
+        tx.send(1).await.unwrap();
+        tx.send(2).await.unwrap();
+        drop(tx);
+        assert!(task.await.unwrap_err().is_panic());
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

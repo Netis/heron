@@ -46,9 +46,9 @@ impl fmt::Display for TraceStatus {
 }
 
 /// In-memory registry of currently-in-flight agent turns, keyed by
-/// `turn_id`. Each `TurnTracker` writes a snapshot here on every ingest
-/// (replacing any prior snapshot for the same turn_id), and removes the
-/// entry when the turn finalizes. The `h-api` `/api/agent-turns` handler
+/// `turn_id`. Each `TurnTracker` updates its head partition's snapshot on
+/// ingest, mutating ordered appends in place, and removes the entry when that
+/// partition finalizes, is discarded, or its tracker exits. The API handler
 /// reads this registry, filters by the requested time window, and unions
 /// the result with rows persisted in DuckDB so the console sees both
 /// in-progress and finalized turns in one list.
@@ -91,7 +91,7 @@ pub struct Trace {
     pub server_ip: IpAddr,
 
     pub start_time_us: i64, // first call's request_time
-    pub end_time_us: i64,   // last call's complete_time (or request_time if no resp)
+    pub end_time_us: i64,   // max complete_time, response_time or request_time across calls
     pub duration_ms: u64,   // (end_time_us - start_time_us) / 1000
 
     pub call_count: u32,
@@ -120,8 +120,8 @@ pub struct Trace {
     pub final_call_id: Option<String>,
 
     /// Ordered list of `LlmCall.id` values that belong to this turn.
-    /// Populated by `TurnTracker::ingest` in ingest order. Replaces the
-    /// Phase-1 `LlmCall.turn_id` back-reference.
+    /// Ordered by request_time, retaining insertion order for equal timestamps.
+    /// Replaces the Phase-1 `LlmCall.turn_id` back-reference.
     pub span_ids: Vec<String>,
 
     pub metadata: serde_json::Value, // future extension point; empty object by default

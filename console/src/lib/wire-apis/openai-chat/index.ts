@@ -289,7 +289,7 @@ function parseChoices(raw: unknown): OpenAiChatChoice[] {
     }
     const tc = parseToolCalls(get(msgRaw, "tool_calls"))
     if (tc.length > 0) message.tool_calls = tc
-    const reasoning = asString(get(msgRaw, "reasoning_content"))
+    const reasoning = asString(get(msgRaw, "reasoning_content")) ?? asString(get(msgRaw, "reasoning"))
     if (reasoning != null && reasoning.length > 0) message.reasoning_content = reasoning
     const refusal = asString(get(msgRaw, "refusal"))
     if (refusal != null) message.refusal = refusal

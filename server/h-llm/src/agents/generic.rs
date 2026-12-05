@@ -1200,7 +1200,7 @@ mod tests {
 
         #[test]
         fn is_turn_terminal_delegates_to_helper() {
-            let r = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
+            let r = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
             let mut c = resp(None, Some(r));
             let wires = crate::wire_apis::build_default_wire_api_registry();
             assert!(GenericProfile.is_turn_terminal(&c.ctx(), &wires));

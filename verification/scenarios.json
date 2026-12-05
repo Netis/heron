@@ -66,6 +66,87 @@
       ]
     },
     {
+      "id": "CLICKHOUSE-LIST-SUMMARY-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Call lists use exact persisted token-estimation summaries and preserve compatible legacy results.",
+      "invariant": "Summarized pages never request response bodies; unknown values retain the shared Rust usage rules and complete detail bodies. Legacy NULLs are filled in paced, bounded, resumable batches.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-TOPOLOGY-BOUNDED-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Topology streams minimal trace records, resolves endpoints in time-pruned batches and enforces an aggregation budget.",
+      "invariant": "Cross-batch inbound and outbound multiplicities preserve the complete graph; budget exhaustion returns an explicit error.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-VERSION-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Metadata updates preserve authoritative source versions even if the source clock is ahead.",
+      "invariant": "Each changed row receives a strictly greater version; exhausted versions fail explicitly and unrelated metadata remains intact.",
+      "verification": [
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-INDEX-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Pairing reads a time-ordered versioned candidate index with recoverable recent-window backfill.",
+      "invariant": "All source versions are mirrored; latest rows are selected before role filtering. Rebuilt indexes and widened windows recover coverage on Atomic and Ordinary, including MV gaps and legacy zero-ID readiness; unchanged generations reuse readiness after restart. Retention uses end time, and recurring scans do not grow with unrelated old history.",
+      "verification": [
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-PAGING-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Paged pairing preserves complete fingerprint clusters and existing classifier semantics.",
+      "invariant": "Equal-time keys and transitive clusters survive page boundaries; overlap catches late unmatched members. Resource exhaustion fails explicitly before incomplete groups are written.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "CLICKHOUSE-PAIR-REPAIR-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-clickhouse",
+      "requirement": "Partial metadata batches replay the durable original group and patches after failure or restart.",
+      "invariant": "Already-tagged and out-of-window members remain in pending repair; fresh rows preserve unrelated metadata, missing rows stay deleted, and exact targets avoid gratuitous writes.",
+      "verification": [
+        "unit",
+        "integration"
+      ]
+    },
+    {
+      "id": "PAIR-SWEEPER-HOOK-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-storage",
+      "requirement": "A backend-owned pairing sweep can replace the shared fallback without changing shutdown and checkpoint behavior.",
+      "invariant": "Handled sweeps bypass legacy queries and hook errors propagate without fallback; other backends retain their existing path.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
       "id": "AGLAKE-RETRY-413-001",
       "tier": 0,
       "priority": "P0",
@@ -206,6 +287,106 @@
       "invariant": "No write is lost on graceful shutdown; the process exits cleanly.",
       "verification": [
         "e2e"
+      ]
+    },
+    {
+      "id": "PROTO-STREAM-INTEGRITY-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-protocol",
+      "requirement": "SSE frames survive UTF-8, chunk, line-ending and capture-EOF boundaries.",
+      "invariant": "Received frames are preserved in order without duplicate events or replacement characters.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "PROTO-TCP-LIFECYCLE-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-protocol",
+      "requirement": "TCP half-close and out-of-order FIN preserve the opposite direction and missing bytes.",
+      "invariant": "A response closes once its own contiguous bytes reach FIN; retransmitted FIN cannot close both directions.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "LLM-STREAM-EVIDENCE-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-llm",
+      "requirement": "Chat and Responses streams retain provider errors and partial output.",
+      "invariant": "Provider terminal state is authoritative; a missing terminal never invents successful completion.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-COMPACT-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Pending turns keep grouping evidence without owning full request or response payloads.",
+      "invariant": "Releasing the stored call releases its payload while turn previews, identity and PID fallback remain correct.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-ACTIVE-LIFECYCLE-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Active snapshots follow their represented partition through completion, discard, idle, drain and tracker exit.",
+      "invariant": "Retired partitions leave no ghost snapshot; surviving tails keep the correct ID and shared trackers remove only their own entries.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-INCREMENTAL-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Ordered long-turn ingestion updates snapshots incrementally without whole-buffer or whole-session rescans.",
+      "invariant": "Every Trace field matches reference assembly, including stable equal-time order, while deterministic work grows linearly on ordered streams.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "DUCKDB-JOURNAL-001",
+      "tier": 0,
+      "priority": "P0",
+      "module": "h-storage-duckdb",
+      "requirement": "Journal mode durably appends deduplicated payloads before asynchronous metadata indexing.",
+      "invariant": "Replay commits its cursor with indexed rows, survives restart and index failure, and hydrates exact payloads on detail reads.",
+      "verification": [
+        "integration",
+        "fault"
+      ]
+    },
+    {
+      "id": "STORAGE-DRAIN-001",
+      "tier": 0,
+      "priority": "P0",
+      "module": "h-storage",
+      "requirement": "Durable sink and maintenance shutdown finish pending writes and surface failures.",
+      "invariant": "Append, index and final-checkpoint failures reach supervision instead of reporting a successful drain.",
+      "verification": [
+        "fault"
+      ]
+    },
+    {
+      "id": "DUCKDB-RESOURCES-001",
+      "tier": 0,
+      "priority": "P1",
+      "module": "h-storage-duckdb",
+      "requirement": "DuckDB resource settings reach the database and checkpoint waits for active writers.",
+      "invariant": "Configured worker, memory, reader and allocator limits are applied without losing an in-flight commit.",
+      "verification": [
+        "unit"
       ]
     }
   ]

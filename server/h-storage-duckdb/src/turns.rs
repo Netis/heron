@@ -120,6 +120,44 @@ fn prepare_turn(t: Trace) -> PreparedTurn {
     }
 }
 
+impl PreparedTurn {
+    fn parameters(&self) -> Vec<&dyn duckdb::ToSql> {
+        let p = self;
+        vec![
+            &p.turn_id,
+            &p.source_id,
+            &p.session_id,
+            &p.wire_api,
+            &p.agent_kind,
+            &p.client_ip,
+            &p.server_ip,
+            &p.start_time,
+            &p.end_time,
+            &p.duration_ms,
+            &p.call_count,
+            &p.models_used,
+            &p.subagents_used,
+            &p.total_input_tokens,
+            &p.total_output_tokens,
+            &p.total_cache_read_input_tokens,
+            &p.total_cache_creation_input_tokens,
+            &p.total_cost_usd,
+            &p.status,
+            &p.final_finish_reason,
+            &p.user_input_preview,
+            &p.user_call_id,
+            &p.final_answer_preview,
+            &p.final_call_id,
+            &p.span_ids,
+            &p.metadata,
+            &p.tool_surfaces_json,
+            &p.tool_call_total,
+            &p.agent_topology,
+            &p.suspicious_skills_json,
+        ]
+    }
+}
+
 impl DuckDbBackend {
     pub(crate) async fn write_traces(&self, turns: Vec<Trace>) -> Result<()> {
         if turns.is_empty() {
@@ -136,8 +174,17 @@ impl DuckDbBackend {
             }
         }
         let conn = self.write_traces_conn.clone();
+        let journal = self.journal.clone();
         tokio::task::spawn_blocking(move || {
             let prepared: Vec<PreparedTurn> = turns.into_iter().map(prepare_turn).collect();
+
+            if let Some(journal) = journal {
+                let rows = prepared
+                    .iter()
+                    .map(|p| crate::journal::row(crate::journal::Table::Traces, &p.parameters()))
+                    .collect::<Result<Vec<_>>>()?;
+                return journal.append(rows);
+            }
 
             let conn = conn
                 .lock()
@@ -147,38 +194,7 @@ impl DuckDbBackend {
                 .map_err(|e| AppError::Storage(format!("failed to create turns appender: {e}")))?;
             for p in &prepared {
                 appender
-                    .append_row(duckdb::params![
-                        p.turn_id,
-                        p.source_id,
-                        p.session_id,
-                        p.wire_api,
-                        p.agent_kind,
-                        p.client_ip,
-                        p.server_ip,
-                        p.start_time,
-                        p.end_time,
-                        p.duration_ms,
-                        p.call_count,
-                        p.models_used,
-                        p.subagents_used,
-                        p.total_input_tokens,
-                        p.total_output_tokens,
-                        p.total_cache_read_input_tokens,
-                        p.total_cache_creation_input_tokens,
-                        p.total_cost_usd,
-                        p.status,
-                        p.final_finish_reason,
-                        p.user_input_preview,
-                        p.user_call_id,
-                        p.final_answer_preview,
-                        p.final_call_id,
-                        p.span_ids,
-                        p.metadata,
-                        p.tool_surfaces_json,
-                        p.tool_call_total,
-                        p.agent_topology,
-                        p.suspicious_skills_json,
-                    ])
+                    .append_row(p.parameters().as_slice())
                     .map_err(|e| AppError::Storage(format!("failed to append turn: {e}")))?;
             }
             appender
@@ -570,7 +586,7 @@ impl DuckDbBackend {
                     &agent_kind,
                     user_call_id.as_deref(),
                     ExtractKind::User,
-                )
+                )?
                 .or_else(|| user_input_preview.clone()),
             };
             let final_answer = match final_answer_preview.as_deref() {
@@ -580,7 +596,7 @@ impl DuckDbBackend {
                     &agent_kind,
                     final_call_id.as_deref(),
                     ExtractKind::Assistant,
-                )
+                )?
                 .or_else(|| final_answer_preview.clone()),
             };
 

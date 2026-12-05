@@ -35,6 +35,9 @@ rust-embed = { workspace = true, optional = true }
 mime_guess = { workspace = true, optional = true }
 
 [features]
+default = ["bundled-duckdb"]
+# Disable default features and set DUCKDB_LIB_DIR to use a matching system library.
+bundled-duckdb = ["h-storage-duckdb/bundled-duckdb", "h-api/bundled-duckdb"]
 console = ["dep:rust-embed", "dep:mime_guess"]
 # Forwards to h-capture's `ebpf` feature so a release binary can be built with
 # on-host SSL-uprobe capture: `cargo build --bin heron --features "console ebpf"`.

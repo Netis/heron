@@ -123,19 +123,15 @@ impl CaptureSource for PcapLiveSource {
                     crate::CaptureError::Other(format!("interface '{}' not found", interface))
                 })?;
 
-            // 16 MiB AF_PACKET ring. The libpcap default (~2 MiB) is too
-            // small to absorb bursts of GRO-coalesced super-segments
-            // (10–60 KB each) that Linux generates on `-i any` for TCP flows
-            // carrying large LLM prompts/SSE bodies. Side-effect of an
-            // undersized ring is silent loss that does NOT show up in
-            // `pcap_stats().dropped` under TPACKET_V3 + immediate_mode,
-            // because dropped packets never reach the per-socket ring.
-            // 16 MiB matches what `tcpdump -B 16384` users typically pick
-            // for chatty TLS / SSE workloads.
+            // Reserve a bounded burst buffer per live source. Large loopback/GRO
+            // packets can fill a small ring while the capture thread is briefly
+            // descheduled or waiting on its downstream queue. This adds buffering
+            // headroom; sustained overload can still cause kernel packet drops.
+            const CAPTURE_BUFFER_BYTES: i32 = 64 * 1024 * 1024;
             let mut cap = Capture::from_device(device)?
                 .immediate_mode(true)
                 .snaplen(snaplen as i32)
-                .buffer_size(16 * 1024 * 1024)
+                .buffer_size(CAPTURE_BUFFER_BYTES)
                 .timeout(500) // 500ms read timeout for shutdown responsiveness
                 .open()?;
 
@@ -152,10 +148,11 @@ impl CaptureSource for PcapLiveSource {
 
             let link_type = cap.get_datalink().0 as u32;
             tracing::info!(
-                "pcap-live: capturing on {} (link_type={}, snaplen={})",
+                "pcap-live: capturing on {} (link_type={}, snaplen={}, requested_buffer_bytes={})",
                 interface,
                 link_type,
                 snaplen,
+                CAPTURE_BUFFER_BYTES,
             );
 
             let mut count: u64 = 0;
