@@ -33,6 +33,20 @@ This design is implemented by the `ts-turn` crate (see `server/ts-turn/`).
   characters plus an ellipsis for each preview. Full request/response bodies
   and headers remain on the independent storage path; pending turns do not
   keep the original `Arc<LlmCall>` alive after ingestion.
+- **Active snapshot ownership:** a published `Trace` belongs to the partition
+  it represents. Completion, discard, idle, drain and tracker exit retire that
+  partition's snapshot, including partitions that emit no completed record.
+  Finalizing a head immediately refreshes any valid tail; a tracker sharing a
+  registry removes only its own published IDs. A new ID is reserved against the
+  earliest represented main-agent call carrying user-start or PID eligibility,
+  so an earlier ineligible prefix cannot consume a valid tail's identity. Existing
+  reservations keep their original ownership.
+- **Ordered append work:** the ordinary ordered path updates the existing
+  snapshot incrementally, with insertion-ordered unique collections. Pending
+  counts and terminal/grace/idle indexes avoid rescanning all calls or sessions
+  on every ingest. Reordering or a partition-boundary change rebuilds only the
+  affected snapshot; persisted turns retain the existing request-time and
+  same-timestamp insertion order.
 - Turn boundaries: profile-defined terminal predicate (`is_turn_terminal` /
   definitive `finish_reason`) OR idle timeout (default 600 s, packet-time
   driven). Partitions without `is_user_turn_start = Some(true)` are dropped

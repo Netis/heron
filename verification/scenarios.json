@@ -191,7 +191,7 @@
       "tier": 1,
       "priority": "P0",
       "module": "heron",
-      "requirement": "capture \u2192 parse \u2192 llm \u2192 turn \u2192 metrics \u2192 storage runs end to end.",
+      "requirement": "capture → parse → llm → turn → metrics → storage runs end to end.",
       "invariant": "A synthesized input produces the expected stored rows.",
       "verification": [
         "e2e"
@@ -248,6 +248,28 @@
       "module": "h-turn",
       "requirement": "Pending turns keep grouping evidence without owning full request or response payloads.",
       "invariant": "Releasing the stored call releases its payload while turn previews, identity and PID fallback remain correct.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-ACTIVE-LIFECYCLE-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Active snapshots follow their represented partition through completion, discard, idle, drain and tracker exit.",
+      "invariant": "Retired partitions leave no ghost snapshot; surviving tails keep the correct ID and shared trackers remove only their own entries.",
+      "verification": [
+        "unit"
+      ]
+    },
+    {
+      "id": "TURN-INCREMENTAL-001",
+      "tier": 1,
+      "priority": "P1",
+      "module": "h-turn",
+      "requirement": "Ordered long-turn ingestion updates snapshots incrementally without whole-buffer or whole-session rescans.",
+      "invariant": "Every Trace field matches reference assembly, including stable equal-time order, while deterministic work grows linearly on ordered streams.",
       "verification": [
         "unit"
       ]
