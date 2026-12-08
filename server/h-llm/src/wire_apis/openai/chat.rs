@@ -291,49 +291,51 @@ fn extract_sse(events: &[SseEventData]) -> (ResponseInfo, ParsedJson) {
             }
         }
 
-        // Final chunk may carry usage (stream_options: {"include_usage": true}).
-        if input_tokens.is_none() {
-            if let Some(usage) = data.get("usage").filter(|u| u.is_object()) {
-                input_tokens = usage
-                    .get("prompt_tokens")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .or_else(|| {
-                        usage
-                            .get("input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as u32)
-                    });
-                output_tokens = usage
-                    .get("completion_tokens")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .or_else(|| {
-                        usage
-                            .get("output_tokens")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as u32)
-                    });
-                total_tokens = usage
-                    .get("total_tokens")
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32);
-                cache_read_input_tokens = usage
-                    .get("prompt_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .and_then(|v| v.as_u64())
-                    .map(|v| v as u32)
-                    .or_else(|| {
-                        usage
-                            .get("cache_read_input_tokens")
-                            .and_then(|v| v.as_u64())
-                            .map(|v| v as u32)
-                    });
-                saw_chunk |= input_tokens.is_some()
-                    || output_tokens.is_some()
-                    || total_tokens.is_some()
-                    || cache_read_input_tokens.is_some();
-            }
+        // Usage may be cumulative; retain the latest valid value of each field.
+        if let Some(usage) = data.get("usage").filter(|u| u.is_object()) {
+            input_tokens = usage
+                .get("prompt_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| {
+                    usage
+                        .get("input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32)
+                })
+                .or(input_tokens);
+            output_tokens = usage
+                .get("completion_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| {
+                    usage
+                        .get("output_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32)
+                })
+                .or(output_tokens);
+            total_tokens = usage
+                .get("total_tokens")
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or(total_tokens);
+            cache_read_input_tokens = usage
+                .get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .map(|v| v as u32)
+                .or_else(|| {
+                    usage
+                        .get("cache_read_input_tokens")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32)
+                })
+                .or(cache_read_input_tokens);
+            saw_chunk |= input_tokens.is_some()
+                || output_tokens.is_some()
+                || total_tokens.is_some()
+                || cache_read_input_tokens.is_some();
         }
     }
 
@@ -1389,6 +1391,156 @@ mod tests {
         assert_eq!(info.input_tokens, Some(10));
         assert_eq!(info.output_tokens, Some(5));
         assert_eq!(info.total_tokens, Some(15));
+    }
+
+    #[test]
+    fn test_extract_sse_usage_uses_latest_cumulative_counts() {
+        let events = vec![
+            make_sse(
+                "",
+                r#"{"choices":[{"delta":{"content":"Hello"}}],"usage":{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":0}}}"#,
+            ),
+            make_sse(
+                "",
+                r#"{"choices":[{"delta":{"content":" world"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17,"prompt_tokens_details":{"cached_tokens":4}}}"#,
+            ),
+            make_sse(
+                "",
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":3,"total_tokens":14,"prompt_tokens_details":{"cached_tokens":2}}}"#,
+            ),
+            make_sse("", "[DONE]"),
+        ];
+        let (info, cache) = extract_sse(&events);
+        assert_eq!(info.input_tokens, Some(11));
+        assert_eq!(info.output_tokens, Some(3));
+        assert_eq!(info.total_tokens, Some(14));
+        assert_eq!(info.cache_read_input_tokens, Some(2));
+        assert_eq!(info.finish_reason.as_deref(), Some("stop"));
+        let body: Value = serde_json::from_str(info.response_body.as_deref().unwrap()).unwrap();
+        assert_eq!(cache.get(), Some(&body));
+        assert_eq!(body["choices"][0]["message"]["content"], "Hello world");
+        assert_eq!(body["choices"][0]["finish_reason"], "stop");
+        assert_eq!(
+            body["usage"],
+            json!({
+                "prompt_tokens": 11, "completion_tokens": 3, "total_tokens": 14,
+                "prompt_tokens_details": {"cached_tokens": 2}
+            })
+        );
+    }
+
+    #[test]
+    fn test_extract_sse_usage_preserves_counts_before_prompt() {
+        let events = vec![
+            make_sse(
+                "",
+                r#"{"usage":{"completion_tokens":2,"total_tokens":12,"cache_read_input_tokens":1}}"#,
+            ),
+            make_sse("", r#"{"usage":{"prompt_tokens":10}}"#),
+        ];
+        let (info, cache) = extract_sse(&events);
+        assert_eq!(info.input_tokens, Some(10));
+        assert_eq!(info.output_tokens, Some(2));
+        assert_eq!(info.total_tokens, Some(12));
+        assert_eq!(info.cache_read_input_tokens, Some(1));
+        assert_eq!(
+            cache.get().unwrap()["usage"],
+            json!({
+                "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12,
+                "prompt_tokens_details": {"cached_tokens": 1}
+            })
+        );
+    }
+
+    #[test]
+    fn test_extract_sse_usage_updates_fields_independently() {
+        let cases = [
+            (json!({"completion_tokens": 5}), [10, 5, 12, 1]),
+            (
+                json!({"prompt_tokens": null, "completion_tokens": 5, "total_tokens": "invalid",
+                    "prompt_tokens_details": {"cached_tokens": -1}}),
+                [10, 5, 12, 1],
+            ),
+            (
+                json!({"prompt_tokens": 12, "completion_tokens": false, "total_tokens": 1.5,
+                    "prompt_tokens_details": null}),
+                [12, 2, 12, 1],
+            ),
+            (
+                json!({"prompt_tokens": {}, "completion_tokens": [], "total_tokens": 15,
+                    "prompt_tokens_details": {"cached_tokens": "invalid"}}),
+                [10, 2, 15, 1],
+            ),
+            (
+                json!({"prompt_tokens": 12, "completion_tokens": null, "total_tokens": null,
+                    "prompt_tokens_details": {"cached_tokens": null}}),
+                [12, 2, 12, 1],
+            ),
+            (
+                json!({"prompt_tokens": -1, "completion_tokens": "invalid", "total_tokens": -1,
+                    "prompt_tokens_details": {"cached_tokens": 4}}),
+                [10, 2, 12, 4],
+            ),
+            (
+                json!({"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0,
+                    "prompt_tokens_details": {"cached_tokens": 0}}),
+                [0, 0, 0, 0],
+            ),
+            (
+                json!({"input_tokens": 12, "output_tokens": 5, "cache_read_input_tokens": 3}),
+                [12, 5, 12, 3],
+            ),
+            (
+                json!({"prompt_tokens": null, "input_tokens": 12,
+                    "completion_tokens": "invalid", "output_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": null}, "cache_read_input_tokens": 3}),
+                [12, 5, 12, 3],
+            ),
+            (
+                json!({"prompt_tokens": 0, "input_tokens": 12,
+                    "completion_tokens": 0, "output_tokens": 5,
+                    "prompt_tokens_details": {"cached_tokens": 0}, "cache_read_input_tokens": 3}),
+                [0, 0, 12, 0],
+            ),
+        ];
+        for (usage, expected) in cases {
+            let events = vec![
+                make_sse(
+                    "",
+                    r#"{"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+                ),
+                make_sse("", &json!({"usage": usage}).to_string()),
+                make_sse("", r#"{"usage":null}"#),
+                make_sse("", r#"{"usage":"invalid"}"#),
+                make_sse("", r#"{"choices":[]}"#),
+            ];
+            let (info, cache) = extract_sse(&events);
+            assert_eq!(
+                (
+                    info.input_tokens,
+                    info.output_tokens,
+                    info.total_tokens,
+                    info.cache_read_input_tokens
+                ),
+                (
+                    Some(expected[0]),
+                    Some(expected[1]),
+                    Some(expected[2]),
+                    Some(expected[3])
+                ),
+                "usage: {usage}"
+            );
+            let body: Value = serde_json::from_str(info.response_body.as_deref().unwrap()).unwrap();
+            assert_eq!(cache.get(), Some(&body));
+            assert_eq!(
+                body["usage"],
+                json!({
+                    "prompt_tokens": expected[0], "completion_tokens": expected[1],
+                    "total_tokens": expected[2], "prompt_tokens_details": {"cached_tokens": expected[3]}
+                }),
+                "usage: {usage}"
+            );
+        }
     }
 
     #[test]
