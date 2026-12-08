@@ -1206,20 +1206,17 @@ mod tests {
                     "choices": [{"index": 0, "delta": {"content": "received"}, "finish_reason": finish_reason}],
                     "usage": {"prompt_tokens": 10, "completion_tokens": 5, "total_tokens": 15, "prompt_tokens_details": {"cached_tokens": 3}}
                 });
+                // Conflicting fields on an error event must not replace Chat evidence.
                 let error = make_sse(
                     "error",
-                    r#"{"code":"server_error","message":"synthetic failure","param":null}"#,
+                    r#"{"id":"chatcmpl-error","model":"error-model","choices":[{"delta":{"content":"ignored"},"finish_reason":"error"}],"usage":{"prompt_tokens":99,"completion_tokens":88,"total_tokens":187,"prompt_tokens_details":{"cached_tokens":77}},"error":{"code":"server_error","message":"synthetic failure","param":null}}"#,
                 );
                 let terminal = make_sse("", &terminal.to_string());
-                let mut events = if error_first {
+                let events = if error_first {
                     vec![error, terminal]
                 } else {
                     vec![terminal, error]
                 };
-                events.push(make_sse(
-                    "",
-                    r#"{"id":"chatcmpl-later","model":"later-model","choices":[],"usage":{"prompt_tokens":99,"completion_tokens":88,"total_tokens":187}}"#,
-                ));
                 let (info, body) = extract_sse(&events);
                 let value = body.get().expect("provider result must survive");
                 assert_eq!(info.response_id.as_deref(), Some("chatcmpl-finished"));
@@ -1236,6 +1233,60 @@ mod tests {
                     json!({"code":"server_error","message":"synthetic failure","param":null})
                 );
                 assert!(value.get("status").is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn test_extract_sse_usage_updates_after_error() {
+        for event_type in ["", "message"] {
+            for final_id in [None, Some("chatcmpl-original"), Some("chatcmpl-later")] {
+                let mut final_usage = json!({
+                    "choices": [],
+                    "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17,
+                        "prompt_tokens_details": {"cached_tokens": 3}}
+                });
+                if let Some(id) = final_id {
+                    final_usage["id"] = json!(id);
+                }
+                let events = [
+                    make_sse(
+                        event_type,
+                        r#"{"id":"chatcmpl-original","model":"synthetic-model","choices":[{"delta":{"content":"received"},"finish_reason":"stop"}],"usage":{"prompt_tokens":10,"completion_tokens":0,"total_tokens":10,"prompt_tokens_details":{"cached_tokens":1}}}"#,
+                    ),
+                    make_sse(
+                        "error",
+                        r#"{"error":{"code":"server_error","message":"synthetic failure","param":null},"usage":{"prompt_tokens":99,"completion_tokens":88,"total_tokens":187,"prompt_tokens_details":{"cached_tokens":77}}}"#,
+                    ),
+                    make_sse(event_type, &final_usage.to_string()),
+                ];
+                let (info, cache) = extract_sse(&events);
+                assert_eq!(info.response_id.as_deref(), Some("chatcmpl-original"));
+                assert_eq!(info.model.as_deref(), Some("synthetic-model"));
+                assert_eq!(info.finish_reason.as_deref(), Some("stop"));
+                assert_eq!(info.input_tokens, Some(12));
+                assert_eq!(info.output_tokens, Some(5));
+                assert_eq!(info.total_tokens, Some(17));
+                assert_eq!(info.cache_read_input_tokens, Some(3));
+                let body = cache.get().expect("provider result and error must survive");
+                assert_eq!(
+                    body["choices"][0]["message"],
+                    json!({"role": "assistant", "content": "received"})
+                );
+                assert_eq!(body["choices"][0]["finish_reason"], "stop");
+                assert_eq!(
+                    body["usage"],
+                    json!({"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17,
+                        "prompt_tokens_details": {"cached_tokens": 3}})
+                );
+                assert_eq!(
+                    body["error"],
+                    json!({"code":"server_error","message":"synthetic failure","param":null})
+                );
+                assert_eq!(
+                    serde_json::from_str::<Value>(info.response_body.as_deref().unwrap()).unwrap(),
+                    *body
+                );
             }
         }
     }
