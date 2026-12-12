@@ -430,7 +430,11 @@ fn build_synthetic_body(
         }],
     });
 
-    if input_tokens.is_some() || output_tokens.is_some() || total_tokens.is_some() {
+    if input_tokens.is_some()
+        || output_tokens.is_some()
+        || total_tokens.is_some()
+        || cache_read_input_tokens.is_some()
+    {
         let mut usage = serde_json::Map::new();
         if let Some(it) = input_tokens {
             usage.insert("prompt_tokens".to_string(), Value::from(it));
@@ -1442,6 +1446,25 @@ mod tests {
         assert_eq!(info.input_tokens, Some(10));
         assert_eq!(info.output_tokens, Some(5));
         assert_eq!(info.total_tokens, Some(15));
+    }
+
+    #[test]
+    fn test_extract_sse_cache_only_usage_is_preserved_in_body_and_cache() {
+        let events = [make_sse(
+            "",
+            r#"{"usage":{"prompt_tokens_details":{"cached_tokens":7}}}"#,
+        )];
+        let (info, cache) = extract_sse(&events);
+        assert_eq!(info.input_tokens, None);
+        assert_eq!(info.output_tokens, None);
+        assert_eq!(info.total_tokens, None);
+        assert_eq!(info.cache_read_input_tokens, Some(7));
+        let body: Value = serde_json::from_str(info.response_body.as_deref().unwrap()).unwrap();
+        assert_eq!(cache.get(), Some(&body));
+        assert_eq!(
+            body["usage"],
+            json!({"prompt_tokens_details": {"cached_tokens": 7}})
+        );
     }
 
     #[test]

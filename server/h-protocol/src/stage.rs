@@ -198,6 +198,27 @@ pub fn spawn_http_joiner_stage(
     http_exchanges_tx: Option<mpsc::Sender<HttpExchange>>,
     metrics_sys: &mut MetricsSystem,
 ) -> Vec<JoinHandle<()>> {
+    spawn_http_joiner_stage_with_excluded_paths(
+        worker_rxs,
+        joiner_event_txs,
+        http_exchanges_tx,
+        Vec::new(),
+        metrics_sys,
+    )
+}
+
+/// Like [`spawn_http_joiner_stage`], excluding matching requests and exchanges
+/// before either downstream send. All inputs still pass through the joiner;
+/// heartbeats always pass. Prefixes match the case-sensitive path bytes (without
+/// the query or absolute-form authority), with no decoding or normalization.
+/// For example, `/v1/images/` does not match `/v1/images-other/` or `/v1/images`.
+pub fn spawn_http_joiner_stage_with_excluded_paths(
+    worker_rxs: Vec<mpsc::Receiver<HttpParseEvent>>,
+    joiner_event_txs: Vec<mpsc::Sender<HttpJoinerEvent>>,
+    http_exchanges_tx: Option<mpsc::Sender<HttpExchange>>,
+    excluded_http_path_prefixes: Vec<String>,
+    metrics_sys: &mut MetricsSystem,
+) -> Vec<JoinHandle<()>> {
     assert_eq!(
         worker_rxs.len(),
         joiner_event_txs.len(),
@@ -233,9 +254,16 @@ pub fn spawn_http_joiner_stage(
                 Metric::HttpJoinerUnpaired,
                 Metric::HttpJoinerExpired,
                 Metric::JoinerHeartbeatsReceived,
+                Metric::HttpRequestsExcluded,
+                Metric::HttpExchangesExcluded,
             ],
         );
         let exch_tx = http_exchanges_tx.clone();
+        let excluded_paths = excluded_http_path_prefixes.clone();
+        let excluded_requests = worker_metrics.counter(Metric::HttpRequestsExcluded).clone();
+        let excluded_exchanges = worker_metrics
+            .counter(Metric::HttpExchangesExcluded)
+            .clone();
 
         handles.push(tokio::spawn(async move {
             let shard = i;
@@ -246,6 +274,21 @@ pub fn spawn_http_joiner_stage(
                     None => break 'main "upstream_eof",
                 };
                 for event in joiner.process(input) {
+                    match &event {
+                        HttpJoinerEvent::Request(request)
+                            if http_path_excluded(&request.uri, &excluded_paths) =>
+                        {
+                            excluded_requests.inc();
+                            continue;
+                        }
+                        HttpJoinerEvent::Exchange { request, .. }
+                            if http_path_excluded(&request.uri, &excluded_paths) =>
+                        {
+                            excluded_exchanges.inc();
+                            continue;
+                        }
+                        _ => {}
+                    }
                     // Fan out the storage-bound slice first — constructing
                     // the storage `HttpExchange` is just Arc::clone (no
                     // header/body deep copies).
@@ -293,4 +336,51 @@ pub fn spawn_http_joiner_stage(
         }));
     }
     handles
+}
+
+/// Select the path without allocating or inspecting headers/body. Split the
+/// query first so a slash inside an absolute target's query is never a path.
+fn http_path_excluded(uri: &str, prefixes: &[String]) -> bool {
+    if prefixes.is_empty() {
+        return false;
+    }
+    let target = uri.split_once('?').map_or(uri, |(target, _)| target);
+    let path = if target.starts_with('/') {
+        target
+    } else if let Some((scheme, authority_and_path)) = target.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return false;
+        }
+        authority_and_path
+            .find('/')
+            .map_or("/", |start| &authority_and_path[start..])
+    } else {
+        return false;
+    };
+    prefixes.iter().any(|prefix| path.starts_with(prefix))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::http_path_excluded;
+
+    #[test]
+    fn http_path_prefixes_match_path_bytes_only() {
+        let prefixes = vec!["/v1/images/".into(), "/images/".into()];
+        for (uri, excluded) in [
+            ("/v1/images/generations?size=large", true),
+            ("http://api.example.test/images/edits?q=1", true),
+            ("HTTPS://api.example.test/v1/images/edits", true),
+            ("/v1/images-other/generations", false),
+            ("/v1/images", false),
+            ("/v1/chat/completions?path=/v1/images/edits", false),
+            ("https://api.example.test?path=/v1/images/edits", false),
+            ("/V1/images/edits", false),
+            ("/v1/images%2Fedits", false),
+            ("*", false),
+        ] {
+            assert_eq!(http_path_excluded(uri, &prefixes), excluded, "{uri}");
+        }
+        assert!(!http_path_excluded("/v1/images/edits", &[]));
+    }
 }

@@ -67,6 +67,38 @@ shard_count = 1              # parallel turn-tracker workers
 shard_count = 1              # parallel metrics aggregators
 ```
 
+### Optional: exclude HTTP paths before storage
+
+Exclude dedicated endpoints from HTTP exchange storage and LLM processing with
+an opt-in list on each pipeline:
+
+```toml
+[[pipeline]]
+name = "local"
+excluded_http_path_prefixes = ["/v1/images/", "/images/"]
+# Add this pipeline's sources below as usual.
+```
+
+The default is `[]`, which retains every path. The setting also works in the
+legacy `[pipeline]` configuration. Rules match case-sensitive path prefixes,
+ignoring the query string; HTTP/HTTPS absolute-form request targets are supported.
+Paths are not percent-decoded. For example, `/v1/images/` matches
+`/v1/images/edits?size=large`, but does not match `/v1/images-other`, `/v1/images`
+or `/v1/chat/completions?path=/v1/images/edits`. CLI `-i` and `--pcap-file`
+replace configured pipelines, so use `--config` without those source overrides
+to retain configured exclusions.
+
+Exclusion happens after local HTTP framing and request/response pairing, before
+either downstream consumer receives the record. Retained bodies are unchanged.
+The per-pipeline internal counters `http_requests_excluded` and
+`http_exchanges_excluded` report intentionally excluded observations separately
+from capture drops; their totals can differ for incomplete or in-flight requests.
+
+This reduces downstream processing, transfer and storage, but still captures and
+assembles the excluded traffic locally. If packet dumping is enabled, its raw
+packets are still written. A shared endpoint such as `/v1/responses` can produce
+both text and images; a path rule cannot distinguish those response types.
+
 ### Source types
 
 A pipeline must have at least one `[[pipeline.sources]]` block. Four

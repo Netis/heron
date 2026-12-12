@@ -16,6 +16,14 @@
 # dispatcher_count = 1
 # flow_shard_count = 4
 #
+# # Optional: omit matching HTTP paths before raw HTTP storage and LLM processing.
+# # Case-sensitive byte prefixes; query strings and absolute-form authority ignored.
+# # /v1/images/ matches its children, but not /v1/images or /v1/images-other/.
+# # Empty preserves all traffic. HTTP bodies are still captured/reassembled locally.
+# # Shared Responses/Gemini endpoints cannot separate image from text by path.
+# # Intentional exclusions: http_requests_excluded / http_exchanges_excluded counters.
+# excluded_http_path_prefixes = [] # e.g. ["/v1/images/"]
+#
 # [pipeline.turn]
 # idle_timeout_secs = 600
 # sweep_interval_secs = 10

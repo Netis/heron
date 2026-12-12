@@ -184,6 +184,8 @@ define_metrics! {
     HttpJoinerDone             => { kind: Counter, group: Protocol, short: "http_exchanges_joined"    },
     HttpJoinerUnpaired         => { kind: Counter, group: Protocol, short: "http_exchanges_unpaired"  },
     HttpJoinerExpired          => { kind: Counter, group: Protocol, short: "http_exchanges_expired"   },
+    HttpRequestsExcluded       => { kind: Counter, group: Protocol, short: "http_requests_excluded"   },
+    HttpExchangesExcluded      => { kind: Counter, group: Protocol, short: "http_exchanges_excluded"  },
     HttpJoinerPending          => { kind: Gauge,   group: Protocol, short: "http_exchanges_pending"   },
     JoinerHeartbeatsReceived   => { kind: Counter, group: Protocol, short: "joiner_heartbeats_received" },
 

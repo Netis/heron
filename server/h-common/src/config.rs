@@ -174,6 +174,10 @@ pub struct PipelineDef {
     pub dispatcher_count: usize,
     #[serde(default = "default_flow_shard_count")]
     pub flow_shard_count: usize,
+    /// Case-sensitive URI path prefixes omitted before HTTP storage and LLM processing.
+    /// Empty by default; matching happens after HTTP framing and pairing.
+    #[serde(default)]
+    pub excluded_http_path_prefixes: Vec<String>,
     #[serde(default)]
     pub queues: QueueConfig,
     #[serde(default)]
@@ -192,6 +196,7 @@ impl Default for PipelineDef {
             name: default_pipeline_name(),
             dispatcher_count: default_dispatcher_count(),
             flow_shard_count: default_flow_shard_count(),
+            excluded_http_path_prefixes: Vec::new(),
             queues: QueueConfig::default(),
             turn: TurnConfig::default(),
             metrics: MetricsConfig::default(),
@@ -247,6 +252,7 @@ impl RawAppConfig {
                     name: default_pipeline_name(),
                     dispatcher_count: cfg.dispatcher_count,
                     flow_shard_count: cfg.flow_shard_count,
+                    excluded_http_path_prefixes: cfg.excluded_http_path_prefixes,
                     queues: cfg.queues,
                     turn: cfg.turn,
                     metrics: cfg.metrics,
@@ -476,6 +482,10 @@ pub struct PipelineConfig {
     pub dispatcher_count: usize,
     #[serde(default = "default_flow_shard_count")]
     pub flow_shard_count: usize,
+    /// Case-sensitive URI path prefixes omitted before HTTP storage and LLM processing.
+    /// Empty by default; matching happens after HTTP framing and pairing.
+    #[serde(default)]
+    pub excluded_http_path_prefixes: Vec<String>,
     #[serde(default)]
     pub queues: QueueConfig,
     #[serde(default)]
@@ -491,6 +501,7 @@ impl Default for PipelineConfig {
         Self {
             dispatcher_count: default_dispatcher_count(),
             flow_shard_count: default_flow_shard_count(),
+            excluded_http_path_prefixes: Vec::new(),
             queues: QueueConfig::default(),
             turn: TurnConfig::default(),
             metrics: MetricsConfig::default(),
@@ -2042,6 +2053,37 @@ mod phase2_tests {
         assert_eq!(cfg.storage_turns, 4096);
         assert_eq!(cfg.storage_metrics, 4096);
         assert_eq!(cfg.storage_exchanges, 4096);
+    }
+
+    #[test]
+    fn http_path_exclusions_default_to_empty_in_both_pipeline_formats() {
+        for input in ["[[pipeline]]", "[pipeline]"] {
+            let cfg = AppConfig::from_toml(input);
+            let serialized = serde_json::to_value(&cfg.pipelines[0]).unwrap();
+            assert_eq!(
+                serialized["excluded_http_path_prefixes"],
+                serde_json::json!([])
+            );
+        }
+        let serialized = serde_json::to_value(PipelineConfig::default()).unwrap();
+        assert_eq!(
+            serialized["excluded_http_path_prefixes"],
+            serde_json::json!([])
+        );
+    }
+
+    #[test]
+    fn http_path_exclusions_survive_both_pipeline_config_formats() {
+        for table in ["[[pipeline]]", "[pipeline]"] {
+            let cfg = AppConfig::from_toml(&format!(
+                "{table}\nexcluded_http_path_prefixes = [\"/v1/images/\", \"/images/\"]"
+            ));
+            let serialized = serde_json::to_value(&cfg.pipelines[0]).unwrap();
+            assert_eq!(
+                serialized["excluded_http_path_prefixes"],
+                serde_json::json!(["/v1/images/", "/images/"])
+            );
+        }
     }
 
     #[test]

@@ -52,8 +52,8 @@ use h_llm::agent_classifier::ClassifierConfig;
 use h_llm::model::{LlmCall, LlmEvent, TurnShardInput};
 use h_metrics::model::LlmMetricsBatch;
 use h_protocol::{
-    spawn_flow_dispatcher, spawn_http_joiner_stage, spawn_protocol_stage, HttpExchange,
-    HttpJoinerEvent, WorkerInput,
+    spawn_flow_dispatcher, spawn_http_joiner_stage_with_excluded_paths, spawn_protocol_stage,
+    HttpExchange, HttpJoinerEvent, WorkerInput,
 };
 use h_storage::StorageBackend;
 use h_turn::tracker::TrackerConfig;
@@ -313,13 +313,14 @@ impl Pipeline {
 
             // HTTP joiner stage — `flow_shards` workers per pipeline. Pairs
             // HTTP request/response/SSE events into `HttpJoinerEvent`s. Each
-            // paired `Exchange` is fanned out to `http_exchanges_tx` (all
-            // traffic goes to storage) and to `joiner_event_txs` (h-llm
-            // consumes the same source to extract LLM semantics).
-            let joiner_handles = spawn_http_joiner_stage(
+            // retained `Exchange` is fanned out to `http_exchanges_tx` (raw
+            // HTTP storage) and to `joiner_event_txs` (h-llm consumes the same
+            // source to extract LLM semantics).
+            let joiner_handles = spawn_http_joiner_stage_with_excluded_paths(
                 event_rxs,
                 joiner_event_txs,
                 Some(http_exchanges_tx.clone()),
+                def.excluded_http_path_prefixes.clone(),
                 metrics_sys,
             );
             debug_assert_eq!(joiner_handles.len(), flow_shards);
