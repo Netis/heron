@@ -9,10 +9,6 @@ use tracing::level_filters::LevelFilter;
 use tracing_subscriber::fmt::time::UtcTime;
 use tracing_subscriber::FmtSubscriber;
 
-use heron::create_backend;
-use heron::Pipeline;
-use tokio::task::JoinSet;
-use tokio_util::sync::CancellationToken;
 use h_common::config::{
     config_search_paths, discover_config_path, AppConfig, CaptureSourceConfig, PipelineDef,
 };
@@ -20,11 +16,15 @@ use h_common::internal_metrics::{
     AggregateHistory, HistoryRecorder, Metric, MetricsReporter, MetricsSystem,
 };
 use h_llm::agent_classifier::ClassifierConfig;
+use heron::create_backend;
+use heron::Pipeline;
+use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 mod cmd;
 
 const CAPTURE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
-const PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+const PIPELINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(60);
 const API_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 const RETENTION_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -196,6 +196,28 @@ async fn join_capture_tasks(capture_tasks: &mut JoinSet<()>) {
     while capture_tasks.join_next().await.is_some() {}
 }
 
+fn supervisor_drained(
+    result: Result<Option<(heron::StageTask, tokio::task::JoinError)>, tokio::task::JoinError>,
+    cancel: &CancellationToken,
+) -> bool {
+    match result {
+        Ok(Some((label, err))) => {
+            tracing::error!("pipeline stage '{label}' exited abnormally: {err}");
+            cancel.cancel();
+            false
+        }
+        Ok(None) => {
+            tracing::info!("all pipeline stages exited cleanly");
+            true
+        }
+        Err(e) => {
+            tracing::error!("supervisor join error: {e}");
+            cancel.cancel();
+            false
+        }
+    }
+}
+
 #[tokio::main]
 async fn main() {
     let cli = Cli::parse();
@@ -307,16 +329,15 @@ async fn run_pipeline(cli: Cli) {
         config.pipelines.clone()
     };
 
-    let pcap_extract_roots: std::sync::Arc<Vec<h_pcap_extract::PipelineRoot>> =
-        std::sync::Arc::new(
-            effective_pipelines
-                .iter()
-                .map(|def| h_pcap_extract::PipelineRoot {
-                    name: def.name.clone(),
-                    dump_dir: std::path::PathBuf::from(&def.pcap_dump.dir),
-                })
-                .collect(),
-        );
+    let pcap_extract_roots: std::sync::Arc<Vec<h_pcap_extract::PipelineRoot>> = std::sync::Arc::new(
+        effective_pipelines
+            .iter()
+            .map(|def| h_pcap_extract::PipelineRoot {
+                name: def.name.clone(),
+                dump_dir: std::path::PathBuf::from(&def.pcap_dump.dir),
+            })
+            .collect(),
+    );
 
     // Validate no duplicate source_ids across all pipeline sources.
     {
@@ -764,14 +785,12 @@ async fn run_pipeline(cli: Cli) {
             // Drop our clone — spawned tasks hold theirs.
         }
 
-        // Wait for: ctrl-c, all capture sources finishing, or any pipeline
-        // stage task panicking. Only the signal arm cancels eagerly — the
-        // other two arms let the pipeline drain naturally (`Pipeline::supervise`
-        // returns when every stage's upstream sender drops) and fall through
-        // to the post-drain park below, so the API/console stays available
-        // for inspection. `--exit-after-drain` short-circuits the park.
+        // Wait for ctrl-c, capture EOF, or supervisor completion. A signal or
+        // supervisor failure cancels capture immediately. Clean EOF still
+        // drains naturally and keeps the API available for inspection unless
+        // --exit-after-drain is set.
         let mut supervisor = tokio::spawn(Pipeline::supervise(stage_handles));
-        let mut supervisor_done = false;
+        let mut supervisor_result = None;
         tokio::select! {
             sig = wait_shutdown_signal() => {
                 tracing::info!("received {sig}, stopping...");
@@ -783,14 +802,7 @@ async fn run_pipeline(cli: Cli) {
                 tracing::info!("all capture sources finished");
             }
             res = &mut supervisor => {
-                supervisor_done = true;
-                match res {
-                    Ok(Some((label, err))) => tracing::error!(
-                        "pipeline stage '{label}' exited abnormally: {err}"
-                    ),
-                    Ok(None) => tracing::info!("all pipeline stages exited cleanly"),
-                    Err(e) => tracing::error!("supervisor join error: {e}"),
-                }
+                supervisor_result = Some(supervisor_drained(res, &cancel));
             }
         }
 
@@ -817,32 +829,23 @@ async fn run_pipeline(cli: Cli) {
                 "capture source(s) did not stop in time; forcing shutdown"
             );
             capture_tasks.abort_all();
+            cancel.cancel();
             force_exit = true;
         }
 
         tracing::info!("waiting for pipeline (incl. storage sink) to drain...");
-        let pipeline_drained = if supervisor_done {
-            tracing::info!("pipeline already drained during shutdown");
-            true
+        let pipeline_drained = if let Some(result) = supervisor_result {
+            tracing::info!("pipeline already completed during shutdown");
+            result
         } else {
             match tokio::time::timeout(PIPELINE_DRAIN_TIMEOUT, &mut supervisor).await {
-                Ok(Ok(Some((label, err)))) => {
-                    tracing::error!("pipeline stage '{label}' exited abnormally: {err}");
-                    true
-                }
-                Ok(Ok(None)) => {
-                    tracing::info!("all pipeline stages drained cleanly");
-                    true
-                }
-                Ok(Err(e)) => {
-                    tracing::error!("supervisor join error: {e}");
-                    true
-                }
+                Ok(result) => supervisor_drained(result, &cancel),
                 Err(_) => {
                     tracing::error!(
                         timeout_secs = PIPELINE_DRAIN_TIMEOUT.as_secs(),
                         "pipeline drain timed out; forcing shutdown"
                     );
+                    cancel.cancel();
                     force_exit = true;
                     false
                 }
@@ -850,6 +853,8 @@ async fn run_pipeline(cli: Cli) {
         };
         if pipeline_drained {
             tracing::info!("pipeline drained");
+        } else {
+            force_exit = true;
         }
 
         // Stop reporters now that drain is done — their final tick captures
@@ -876,7 +881,7 @@ async fn run_pipeline(cli: Cli) {
         // post-drain inspection — unless the user opted into batch mode with
         // `--exit-after-drain`, or a real signal already fired `cancel` (in
         // which case the API is already on its way down).
-        if !cancel.is_cancelled() {
+        if pipeline_drained && !force_exit && !cancel.is_cancelled() {
             drained.store(true, Ordering::Release);
             if cli.run.exit_after_drain {
                 tracing::info!("pipeline drained; --exit-after-drain set, exiting");
@@ -893,7 +898,7 @@ async fn run_pipeline(cli: Cli) {
         }
 
         if force_exit {
-            tracing::error!("graceful shutdown stalled; exiting forcefully");
+            tracing::error!("pipeline failed or shutdown stalled; exiting unsuccessfully");
             std::process::exit(1);
         }
     } else {
@@ -1016,6 +1021,63 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::task::JoinHandle;
+
+    fn test_stage() -> heron::StageTask {
+        heron::StageTask {
+            stage: "synthetic_stage",
+            shard: None,
+            pipeline: None,
+            shutdown: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn panicked_pipeline_stage_is_not_drained() {
+        let stage = tokio::spawn(async { panic!("synthetic stage failure") });
+        let supervisor = tokio::spawn(Pipeline::supervise(vec![(test_stage(), stage)]));
+        let result = supervisor.await;
+        assert!(matches!(&result, Ok(Some((_, error))) if error.is_panic()));
+        let cancel = CancellationToken::new();
+        assert!(
+            !supervisor_drained(result, &cancel),
+            "a panicked pipeline stage must not report a successful drain"
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "stage failure must cancel capture immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn panicked_supervisor_is_not_drained() {
+        let supervisor = tokio::spawn(async {
+            panic!("synthetic supervisor failure");
+            #[allow(unreachable_code)]
+            None::<(heron::StageTask, tokio::task::JoinError)>
+        });
+        let result = supervisor.await;
+        assert!(matches!(&result, Err(error) if error.is_panic()));
+        let cancel = CancellationToken::new();
+        assert!(
+            !supervisor_drained(result, &cancel),
+            "a panicked supervisor must not report a successful drain"
+        );
+        assert!(
+            cancel.is_cancelled(),
+            "supervisor failure must cancel capture immediately"
+        );
+    }
+
+    #[tokio::test]
+    async fn clean_pipeline_supervisor_is_drained() {
+        let stage = tokio::spawn(async {});
+        let supervisor = tokio::spawn(Pipeline::supervise(vec![(test_stage(), stage)]));
+        let result = supervisor.await;
+        assert!(matches!(&result, Ok(None)));
+        let cancel = CancellationToken::new();
+        assert!(supervisor_drained(result, &cancel));
+        assert!(!cancel.is_cancelled());
+    }
 
     /// Simulates the shutdown coordinator's drain path when the supervisor
     /// JoinHandle has already completed in the select! block. Verifies that

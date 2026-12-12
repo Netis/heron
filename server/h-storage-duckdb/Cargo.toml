@@ -16,6 +16,9 @@ async-trait.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
+serde.workspace = true
+sha2 = "0.10"
+libc.workspace = true
 chrono.workspace = true
 bytes.workspace = true
 
@@ -23,6 +26,10 @@ bytes.workspace = true
 tempfile = "3"
 
 [features]
+# Standalone builds/tests bundle DuckDB unless explicitly disabled.
+default = ["bundled-duckdb"]
+bundled-duckdb = ["duckdb/bundled", "duckdb/json"]
+
 # Enables `fault_injection` module + injection hooks on backend paths.
 # Off by default: production builds and `cargo test --workspace` see
 # no extra code. Tests that exercise recovery paths opt in explicitly.

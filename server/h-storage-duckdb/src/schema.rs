@@ -1,8 +1,8 @@
 //! DDL constants for the DuckDB-backed schema, plus the `init()` bootstrap
 //! that creates every table and runs forward-compatible migrations.
 
-use tracing::info;
 use h_common::error::{AppError, Result};
+use tracing::info;
 
 use crate::DuckDbBackend;
 
@@ -180,6 +180,7 @@ pub(crate) async fn init(backend: &DuckDbBackend) -> Result<()> {
     // Any writer works — they share the same DuckDB instance. Using the
     // calls writer keeps init deterministic.
     let conn = backend.write_spans_conn.clone();
+    let journal_enabled = backend.journal.is_some();
     tokio::task::spawn_blocking(move || {
         let conn = conn
             .lock()
@@ -289,7 +290,7 @@ pub(crate) async fn init(backend: &DuckDbBackend) -> Result<()> {
         // table. TPOT is reconstructed per-call (complete_time -
         // response_time) / output_tokens; active_calls_* can't be
         // reconstructed (live concurrency sampling) and stays 0.
-        if rollup_empty_but_calls_present(&conn) {
+        if !journal_enabled && !crate::journal::owns_database(&conn)? && rollup_empty_but_calls_present(&conn) {
             tracing::info!(
                 "llm_metrics is empty but llm_calls has rows — back-filling rollup history"
             );

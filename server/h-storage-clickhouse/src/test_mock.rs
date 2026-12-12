@@ -90,6 +90,10 @@ pub(crate) fn test_backend(mock: &Mock, optimize: bool) -> ClickHouseBackend {
         password: String::new(),
         database: "heron".to_string(),
         optimize_on_sweep: optimize,
+        summary_worker: crate::summary::SummaryWorker::default(),
+        pairing_gate: tokio::sync::Mutex::new(()),
+        pairing_limits: crate::pairing::Limits::default(),
+        pairing_faults: crate::pairing_tests::Faults::default(),
     }
 }
 

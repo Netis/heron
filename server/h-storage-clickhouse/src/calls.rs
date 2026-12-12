@@ -1,5 +1,7 @@
 //! `spans` table I/O — write + paginated / by-id / by-id-list reads.
 
+use std::collections::HashMap;
+
 use clickhouse::Row;
 use serde::Deserialize;
 
@@ -34,6 +36,7 @@ struct CallListRow {
     id: String,
     source_id: String,
     request_time_ms: i64,
+    request_time_us: i64,
     wire_api: String,
     model: String,
     status_code: Option<u16>,
@@ -47,7 +50,7 @@ struct CallListRow {
     server_ip: String,
     server_port: u16,
     request_path: String,
-    response_body: Option<String>,
+    tokens_estimated: Option<bool>,
     is_agent_request: bool,
     tool_surface: Option<String>,
     agent_topology: Option<String>,
@@ -209,22 +212,84 @@ impl ClickHouseBackend {
 
         let offset = (query.page.saturating_sub(1)) as u64 * query.page_size as u64;
         let items_sql = format!(
-            "SELECT id, source_id, toUnixTimestamp64Milli(request_time) AS request_time_ms, \
+            "SELECT id, source_id, toUnixTimestamp64Milli(request_time) AS request_time_ms, request_time AS request_time_us, \
              wire_api, model, status_code, is_stream, finish_reason, ttft_ms, e2e_latency_ms, \
              input_tokens, output_tokens, client_ip, server_ip, server_port, request_path, \
-             response_body, is_agent_request, tool_surface, agent_topology, tool_call_count, \
+             tokens_estimated, is_agent_request, tool_surface, agent_topology, tool_call_count, \
              tool_names_json, process_pid, process_comm, process_exe \
              FROM spans WHERE {where_sql} \
              ORDER BY {} {sort_order}, id ASC LIMIT {} OFFSET {offset}",
             query.sort_by, query.page_size,
         );
-        let rows = self
+        let mut rows = self
             .client
             .query(&items_sql)
             .fetch_all::<CallListRow>()
             .await
             .map_err(|e| ch_err("query_spans items", e))?;
 
+        // Only unknown positive-token page keys need compatibility bodies. Zero
+        // tokens are exact without inspecting JSON; summarized pages do no lookup.
+        for page in rows.chunks_mut(128) {
+            let keys: Vec<_> = page
+                .iter()
+                .filter(|r| {
+                    r.tokens_estimated.is_none()
+                        && (r.input_tokens.unwrap_or(0) > 0 || r.output_tokens.unwrap_or(0) > 0)
+                })
+                .map(|r| crate::summary::SpanKey {
+                    request_time: r.request_time_us,
+                    id: r.id.clone(),
+                })
+                .collect();
+            if keys.is_empty() {
+                continue;
+            }
+            #[derive(Row, Deserialize)]
+            struct UnknownRow {
+                request_time: i64,
+                id: String,
+                tokens_estimated: Option<bool>,
+                input_tokens: Option<u32>,
+                output_tokens: Option<u32>,
+                response_body: Option<String>,
+            }
+            let tuples = keys
+                .iter()
+                .map(|k| k.tuple_sql())
+                .collect::<Vec<_>>()
+                .join(",");
+            let first = keys.iter().map(|k| k.request_time).min().unwrap();
+            let last = keys.iter().map(|k| k.request_time).max().unwrap();
+            let sql=format!("SELECT request_time,id,tokens_estimated,input_tokens,output_tokens,if(isNull(tokens_estimated),response_body,CAST(NULL AS Nullable(String))) AS response_body FROM spans WHERE request_time >= fromUnixTimestamp64Micro({first}) AND request_time <= fromUnixTimestamp64Micro({last}) AND (request_time,id) IN ({tuples})");
+            let mut stream = self
+                .client
+                .query(&sql)
+                .fetch::<UnknownRow>()
+                .map_err(|e| ch_err("list legacy summaries", e))?;
+            let mut summaries = HashMap::new();
+            while let Some(row) = stream
+                .next()
+                .await
+                .map_err(|e| ch_err("list legacy summaries", e))?
+            {
+                let value = row.tokens_estimated.unwrap_or_else(|| {
+                    derive_tokens_estimated(
+                        row.input_tokens,
+                        row.output_tokens,
+                        row.response_body.as_deref(),
+                    )
+                });
+                summaries.insert((row.request_time, row.id), value);
+            }
+            for row in page {
+                if row.tokens_estimated.is_none() {
+                    row.tokens_estimated = summaries
+                        .get(&(row.request_time_us, row.id.clone()))
+                        .copied();
+                }
+            }
+        }
         let items = rows.into_iter().map(call_list_item).collect();
         Ok(SpansPage { total, items })
     }
@@ -402,8 +467,9 @@ fn row_process(pid: Option<u32>, comm: Option<String>, exe: Option<String>) -> O
 }
 
 fn call_list_item(r: CallListRow) -> SpanListItem {
-    let tokens_estimated =
-        derive_tokens_estimated(r.input_tokens, r.output_tokens, r.response_body.as_deref());
+    let tokens_estimated = r
+        .tokens_estimated
+        .unwrap_or_else(|| derive_tokens_estimated(r.input_tokens, r.output_tokens, None));
     let tool_names = parse_json_string_list(r.tool_names_json.as_deref());
     let process = row_process(r.process_pid, r.process_comm, r.process_exe);
     SpanListItem {

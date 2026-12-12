@@ -18,21 +18,29 @@ mod client;
 mod distincts;
 mod exchanges;
 #[cfg(test)]
-#[cfg(test)]
 mod it;
+mod metrics;
+mod pairing;
+mod pairing_groups;
+mod pairing_repair;
+#[cfg(test)]
+mod pairing_tests;
 #[cfg(test)]
 mod query_tests;
+mod retention;
 #[cfg(test)]
 mod retention_tests;
-#[cfg(test)]
-mod test_mock;
-mod metrics;
-mod retention;
 mod rows;
 mod schema;
 mod services;
 mod sessions;
 mod sql;
+mod summary;
+#[cfg(test)]
+mod summary_tests;
+#[cfg(test)]
+mod test_mock;
+mod topology;
 mod turns;
 
 use async_trait::async_trait;
@@ -43,7 +51,7 @@ use h_common::error::Result;
 use h_llm::model::LlmCall;
 use h_metrics::model::{LlmFinishMetric, LlmMetric};
 use h_protocol::HttpExchange;
-use h_turn::{Trace, PairCandidate};
+use h_turn::{PairCandidate, Trace};
 
 use h_storage::query::*;
 use h_storage::retention::{RetentionPolicy, RetentionReport};
@@ -64,6 +72,11 @@ pub struct ClickHouseBackend {
     pub(crate) database: String,
     /// When true, `apply_retention` follows each DELETE with `OPTIMIZE FINAL`.
     pub(crate) optimize_on_sweep: bool,
+    pub(crate) summary_worker: summary::SummaryWorker,
+    pub(crate) pairing_gate: tokio::sync::Mutex<()>,
+    pub(crate) pairing_limits: pairing::Limits,
+    #[cfg(test)]
+    pub(crate) pairing_faults: pairing_tests::Faults,
 }
 
 impl ClickHouseBackend {
@@ -84,6 +97,11 @@ impl ClickHouseBackend {
             password: config.password.clone(),
             database: config.database.clone(),
             optimize_on_sweep: config.optimize_on_sweep,
+            summary_worker: summary::SummaryWorker::default(),
+            pairing_gate: tokio::sync::Mutex::new(()),
+            pairing_limits: pairing::Limits::default(),
+            #[cfg(test)]
+            pairing_faults: pairing_tests::Faults::default(),
         })
     }
 }
@@ -91,7 +109,9 @@ impl ClickHouseBackend {
 #[async_trait]
 impl StorageBackend for ClickHouseBackend {
     async fn init(&self) -> Result<()> {
-        schema::init(self).await
+        schema::init(self).await?;
+        self.summary_worker.start(self.client.clone());
+        Ok(())
     }
 
     async fn write_spans(&self, calls: Vec<LlmCall>) -> Result<()> {
@@ -118,10 +138,7 @@ impl StorageBackend for ClickHouseBackend {
         ClickHouseBackend::query_http_exchange_by_id(self, id).await
     }
 
-    async fn query_http_exchanges(
-        &self,
-        query: &HttpExchangesQuery,
-    ) -> Result<HttpExchangesPage> {
+    async fn query_http_exchanges(&self, query: &HttpExchangesQuery) -> Result<HttpExchangesPage> {
         ClickHouseBackend::query_http_exchanges(self, query).await
     }
 
@@ -222,10 +239,7 @@ impl StorageBackend for ClickHouseBackend {
         ClickHouseBackend::query_session_by_id(self, source_id, session_id).await
     }
 
-    async fn query_session_traces(
-        &self,
-        query: &SessionTracesQuery,
-    ) -> Result<SessionTracesPage> {
+    async fn query_session_traces(&self, query: &SessionTracesQuery) -> Result<SessionTracesPage> {
         ClickHouseBackend::query_session_traces(self, query).await
     }
 
@@ -254,6 +268,16 @@ impl StorageBackend for ClickHouseBackend {
 
     async fn apply_retention(&self, policy: RetentionPolicy) -> Result<RetentionReport> {
         ClickHouseBackend::apply_retention(self, policy).await
+    }
+
+    async fn sweep_pair_window(
+        &self,
+        start_us: i64,
+        end_us: i64,
+    ) -> Result<Option<h_storage::pair_sweeper::SweepStats>> {
+        ClickHouseBackend::sweep_pair_window(self, start_us, end_us)
+            .await
+            .map(Some)
     }
 
     async fn query_pair_candidates(

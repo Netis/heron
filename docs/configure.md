@@ -67,6 +67,38 @@ shard_count = 1              # parallel turn-tracker workers
 shard_count = 1              # parallel metrics aggregators
 ```
 
+### Optional: exclude HTTP paths before storage
+
+Exclude dedicated endpoints from HTTP exchange storage and LLM processing with
+an opt-in list on each pipeline:
+
+```toml
+[[pipeline]]
+name = "local"
+excluded_http_path_prefixes = ["/v1/images/", "/images/"]
+# Add this pipeline's sources below as usual.
+```
+
+The default is `[]`, which retains every path. The setting also works in the
+legacy `[pipeline]` configuration. Rules match case-sensitive path prefixes,
+ignoring the query string; HTTP/HTTPS absolute-form request targets are supported.
+Paths are not percent-decoded. For example, `/v1/images/` matches
+`/v1/images/edits?size=large`, but does not match `/v1/images-other`, `/v1/images`
+or `/v1/chat/completions?path=/v1/images/edits`. CLI `-i` and `--pcap-file`
+replace configured pipelines, so use `--config` without those source overrides
+to retain configured exclusions.
+
+Exclusion happens after local HTTP framing and request/response pairing, before
+either downstream consumer receives the record. Retained bodies are unchanged.
+The per-pipeline internal counters `http_requests_excluded` and
+`http_exchanges_excluded` report intentionally excluded observations separately
+from capture drops; their totals can differ for incomplete or in-flight requests.
+
+This reduces downstream processing, transfer and storage, but still captures and
+assembles the excluded traffic locally. If packet dumping is enabled, its raw
+packets are still written. A shared endpoint such as `/v1/responses` can produce
+both text and images; a path rule cannot distinguish those response types.
+
 ### Source types
 
 A pipeline must have at least one `[[pipeline.sources]]` block. Four
@@ -83,6 +115,12 @@ interface = "eth0"
 bpf_filter = "tcp port 8000"   # see "BPF filters" below
 snaplen = 262144               # max bytes per packet (256 KiB default)
 ```
+
+Each live source requests a 64 MiB libpcap capture buffer to absorb short
+packet bursts. The operating system determines the actual allocation. This
+bounded per-source reserve does not replace downstream capacity planning;
+sustained overload can still drop packets. The startup log reports the
+requested buffer size, and capture counters report observed kernel drops.
 
 #### `pcap-file` — replay from a file
 
@@ -207,6 +245,83 @@ path = "data/heron.duckdb"
 
 The path is relative to the working directory. Parent directories are
 created automatically on first run.
+
+For constrained hosts, optional resource settings apply to the shared database
+instance and survive connection recovery:
+
+```toml
+[storage.duckdb]
+path = "data/heron.duckdb"
+threads = 1
+memory_limit_mb = 768
+read_pool_size = 1
+allocator_background_threads = true
+```
+
+`allocator_background_threads` enables DuckDB's own allocator housekeeping where
+supported. This can release unused resident pages after large writes without
+waiting for another task on the same allocator arena. It does not replace the
+memory budget or bound all allocations; the extra background work shares the
+process CPU limit. Omit it to retain DuckDB's default, or set it to `false` to
+explicitly disable it. Connection recovery preserves the configured value.
+
+Pairing maintenance requests a periodic checkpoint only after metadata updates
+or while retrying failed maintenance. Unchanged scans do not checkpoint unrelated
+body writes; shutdown still performs a final checkpoint. A checkpoint waits for
+current batches on all four writers, then pauses new batches until it completes.
+This avoids writer/checkpoint lock conflicts; it does not guarantee that a given
+memory budget can handle the load.
+
+Omitting these keys preserves DuckDB's automatic thread/memory sizing and the
+four-reader pool. The memory budget uses decimal MB and covers DuckDB-managed
+memory, not every allocation in Heron. An overly small budget can fail writes;
+monitor storage flush errors and capture drops. Set a process memory/CPU limit
+through the service manager as well, and tune pipeline queues and batch size for
+large bodies. CLI `-i` and `--pcap-file` replace pipeline definitions with defaults;
+to retain these queue settings, define the source in the config instead.
+
+### Sequential journal ingestion (opt-in)
+
+```toml
+[storage.duckdb]
+path = "data/heron.duckdb"
+journal = true
+
+[storage.retention]
+enabled = false
+```
+
+Journal mode appends full captured bodies and headers to segmented files beside
+`<database-path>.journal`. Equal payload bytes share a reference while present in
+a bounded recent-content cache. DuckDB stores small metadata and typed references;
+call/HTTP details read the payload on demand. Legacy inline records remain readable.
+Lists and lite turn views do not read payload files; token-estimation flags are
+computed before externalizing the response. This changes storage, not the upstream
+body-cap policy or SSE reconstruction behavior.
+
+A write acknowledgement means the payload and record files have been synced.
+One independent index worker reads bounded metadata batches from disk. Each index
+transaction commits its rows, payload references and journal cursor together;
+failed indexing retries the same durable records, including after a restart.
+There is no in-memory backlog proportional to the journal size. Shutdown waits
+for indexing to reach the durable watermark before final pairing maintenance.
+A failed append stops the supervised capture pipeline rather than dropping a
+batch. Disk capacity still bounds ingestion; monitor free space and the logged
+`durable`/`indexed` watermarks and index errors.
+
+Files rotate at a 64 MiB target; an individual larger payload is kept intact.
+Metadata batches target 256 KiB with a 16 MiB format ceiling per record/batch;
+wide and finish metric rows are committed together. Recovery repairs only an
+incomplete final frame; a complete checksum mismatch or non-final damaged segment
+is an error. Keep the database and its journal directory together when moving or
+removing a dataset. Disabling journal mode does not convert existing external
+payloads back into inline bodies or erase their files.
+
+Automatic row retention is rejected for journal-owned datasets, including after
+journal mode is disabled. It cannot reclaim a shared segment by deleting only
+one database row. Manage the complete dataset's lifetime explicitly; segment
+compaction and automatic journal retention are not implemented. The default
+`journal = false` retains the existing inline backend and retention behavior.
 
 ### ClickHouse-specific
 

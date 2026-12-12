@@ -6,7 +6,8 @@
 //! terminal and every partition becomes one `Trace`. Partitions that
 //! contain no `is_user_turn_start = Some(true)` call are discarded.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::net::IpAddr;
 use std::time::{Duration, Instant};
 
 use uuid::Uuid;
@@ -17,17 +18,55 @@ use h_llm::agent_classifier::SuspiciousSignal;
 use h_llm::model::AgentCall;
 
 use crate::model::{ActiveTraceRegistry, Trace, TraceStatus};
+#[cfg(test)]
 use crate::SuspiciousSkillRollup;
+
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default)]
+struct WorkCounts {
+    snapshot_visits: usize,
+    terminal_visits: usize,
+    session_visits: usize,
+    final_visits: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    static WORK_COUNTS: std::cell::Cell<WorkCounts> = const { std::cell::Cell::new(WorkCounts {
+        snapshot_visits: 0, terminal_visits: 0, session_visits: 0, final_visits: 0,
+    }) };
+}
+
+macro_rules! count_work {
+    ($field:ident, $count:expr) => {
+        #[cfg(test)]
+        WORK_COUNTS.with(|cell| {
+            let mut counts = cell.get();
+            counts.$field += $count;
+            cell.set(counts);
+        });
+    };
+}
+
+#[cfg(test)]
+fn reset_work() {
+    WORK_COUNTS.with(|cell| cell.set(WorkCounts::default()));
+}
+
+#[cfg(test)]
+fn work() -> WorkCounts {
+    WORK_COUNTS.with(std::cell::Cell::get)
+}
 
 const FINAL_ANSWER_PREVIEW_CHARS: usize = 500;
 const USER_INPUT_PREVIEW_CHARS: usize = 500;
 
 fn truncate_preview(s: &str, max_chars: usize) -> String {
-    if s.chars().count() <= max_chars {
-        return s.to_string();
+    let mut chars = s.chars();
+    let mut out: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        out.push('…');
     }
-    let mut out: String = s.chars().take(max_chars).collect();
-    out.push('…');
     out
 }
 
@@ -66,76 +105,146 @@ pub enum TurnEvent {
     Completed(Trace),
 }
 
+/// Only metadata consumed by turn assembly. Raw bodies and headers remain on
+/// the independently owned storage call, rather than living until turn close.
+#[derive(Debug)]
+struct CallSummary {
+    source_id: String,
+    id: String,
+    wire_api: &'static str,
+    model: String,
+    request_time: i64,
+    response_time: Option<i64>,
+    complete_time: Option<i64>,
+    finish_reason: Option<String>,
+    input_tokens: Option<u32>,
+    output_tokens: Option<u32>,
+    cache_read_input_tokens: Option<u32>,
+    cache_creation_input_tokens: Option<u32>,
+    client_ip: IpAddr,
+    server_ip: IpAddr,
+    has_process: bool,
+}
+
+#[derive(Debug)]
+struct AgentSummary {
+    agent_kind: &'static str,
+    session_id: String,
+    subagent_name: Option<String>,
+    is_user_turn_start: Option<bool>,
+    is_turn_terminal: bool,
+    /// Already bounded to the same Unicode previews persisted on Trace.
+    user_input: Option<String>,
+    assistant_text: Option<String>,
+    tool_surface: Option<ToolSurface>,
+    agent_topology: Option<AgentTopology>,
+    tool_call_count: u32,
+    suspicious_signals: Vec<SuspiciousSignal>,
+}
+
+#[derive(Debug)]
+struct TurnCall {
+    call: CallSummary,
+    agent: AgentSummary,
+}
+
+impl From<AgentCall> for TurnCall {
+    fn from(ic: AgentCall) -> Self {
+        let AgentCall { call, agent } = ic;
+        Self {
+            call: CallSummary {
+                source_id: call.source_id.clone(),
+                id: call.id.clone(),
+                wire_api: call.wire_api,
+                model: call.model.clone(),
+                request_time: call.request_time,
+                response_time: call.response_time,
+                complete_time: call.complete_time,
+                finish_reason: call.finish_reason.clone(),
+                input_tokens: call.input_tokens,
+                output_tokens: call.output_tokens,
+                cache_read_input_tokens: call.cache_read_input_tokens,
+                cache_creation_input_tokens: call.cache_creation_input_tokens,
+                client_ip: call.client_ip,
+                server_ip: call.server_ip,
+                has_process: call.process.is_some(),
+            },
+            agent: AgentSummary {
+                agent_kind: agent.agent_kind,
+                session_id: agent.session_id,
+                subagent_name: agent.subagent_name,
+                is_user_turn_start: agent.is_user_turn_start,
+                is_turn_terminal: agent.is_turn_terminal,
+                user_input: agent
+                    .user_input
+                    .map(|text| truncate_preview(&text, USER_INPUT_PREVIEW_CHARS)),
+                assistant_text: agent
+                    .assistant_text
+                    .map(|text| truncate_preview(&text, FINAL_ANSWER_PREVIEW_CHARS)),
+                tool_surface: agent.tool_surface,
+                agent_topology: agent.agent_topology,
+                tool_call_count: agent.tool_call_count,
+                suspicious_signals: agent.suspicious_signals,
+            },
+        }
+    }
+}
+
 #[derive(Debug)]
 struct BufferedCall {
-    ic: AgentCall,
-    /// Wall-clock `Instant` at the moment ingest stored this call. Each
-    /// terminal's grace is checked against its own arrival time **in
-    /// wall-clock**, not event time — grace measures pipeline fan-in jitter,
-    /// which is a physical-time phenomenon.
-    arrived_at_wall: Instant,
+    ic: TurnCall,
     /// Cached "this call is a main-agent turn terminator" — i.e.
     /// `agent.subagent_name.is_none() && agent.is_turn_terminal`. Cached at
     /// ingest time so finalize doesn't re-compose per element.
     is_terminal: bool,
 }
 
+#[path = "tracker_aggregate.rs"]
+mod aggregate;
+use aggregate::{build_turn, build_turn_with_rollup, TraceRollup};
+
+type CallOrder = (i64, u64);
+type SessionKey = (String, String);
+
 #[derive(Default, Debug)]
-struct SessionBuffer {
-    /// Calls awaiting partition, ordered by `request_time`. The Vec at each
-    /// key handles request_time collisions in insertion order.
-    pending: BTreeMap<i64, Vec<BufferedCall>>,
-    /// `arrived_at_wall` of the earliest pending terminal. `None` ⇒ no
-    /// terminal currently pending. Set by ingest; reseated by finalize after
-    /// each partition emission.
-    grace_started_at_wall: Option<Instant>,
-    /// Largest `request_time` ever included in a finalized (or discarded)
-    /// partition for this session. New arrivals strictly older than this are
-    /// orphaned at the entry guard.
-    last_finalized_request_time: Option<i64>,
-    /// Latest per-source `virtual_now` observed for this buffer, in
-    /// event-time µs. Used as the idle reference by `sweep` / `gc_buffers`.
-    last_activity_us: i64,
-    /// Stable `turn_id` for the in-progress turn currently assembling in
-    /// this buffer. Minted lazily on the first ingest after the previous
-    /// turn was finalized; reused by every snapshot inserted into the
-    /// `ActiveTraceRegistry` and by the eventual `Completed` turn so the
-    /// in-memory in-progress entry's id matches the row that gets
-    /// persisted (lets the API drop the registry entry without a
-    /// frontend "row jump"). Cleared on every finalize / sweep / flush.
-    current_turn_id: Option<String>,
+struct HeadSnapshot {
+    turn_id: Option<String>,
+    closed: bool,
+    rollup: TraceRollup,
 }
 
-/// Single stateful owner of turn assembly. Passive: callers drive it via
-/// `ingest`, `advance_time`, `sweep`, `flush_all`.
-///
-/// Pure assembly stage: classification (`is_turn_terminal`, `is_user_turn_start`,
-/// `subagent_name`, `is_auxiliary`, `user_input`, `assistant_text`) is decided
-/// once at the h-llm boundary and carried on `AgentCall.agent`. The tracker
-/// only reads those fields — no profile or wire-api registry held here.
-/// "Main-agent terminal" is composed at read sites as
-/// `agent.subagent_name.is_none() && agent.is_turn_terminal`.
-///
-/// Two clocks by design:
-/// * `virtual_now_by_source` — per-source event-time watermark. Bumped by
-///   each source's own heartbeats and ingested calls. Used for idle sweep,
-///   gc, and the orphan guard. Per-source so one source's activity cannot
-///   fast-forward another source's idle/gc horizon.
-/// * `Instant` taken at ingest / advance — wall-clock. Used only for grace.
+#[derive(Default, Debug)]
+struct SessionBuffer {
+    /// The sequence component preserves insertion order at equal timestamps.
+    pending: BTreeMap<CallOrder, BufferedCall>,
+    next_sequence: u64,
+    /// Ordered independently of arrival time: only the first terminal can close.
+    terminals: BTreeMap<CallOrder, Instant>,
+    last_finalized_request_time: Option<i64>,
+    last_activity_us: i64,
+    /// IDs belong to a call actually represented by their snapshot. An earlier
+    /// out-of-order terminal may hide a snapshot without consuming its ID.
+    turn_ids: BTreeMap<CallOrder, String>,
+    head: Option<HeadSnapshot>,
+    grace_deadline: Option<Instant>,
+    idle_activity: Option<i64>,
+    gc_activity: Option<i64>,
+}
+
+/// Stateful turn assembly with per-source event-time idle clocks and a
+/// wall-clock grace budget. Callers drive ingest, heartbeat, sweep and drain.
 pub struct TurnTracker {
     config: TrackerConfig,
-    buffers: HashMap<(String, String), SessionBuffer>,
-    /// Event-time watermark, keyed by `source_id`. `0` ≡ "never seen".
+    buffers: HashMap<SessionKey, SessionBuffer>,
+    pending_count: usize,
     virtual_now_by_source: HashMap<String, i64>,
-    /// Global sweep-interval throttle, in event-time µs. Not per-source — it
-    /// only controls how often `sweep` iterates buffers, not correctness.
+    global_virtual_now: i64,
+    dirty_sources: HashSet<String>,
     last_sweep_us: i64,
+    grace_deadlines: BTreeSet<(Instant, SessionKey)>,
+    idle_by_source: HashMap<String, BTreeSet<(i64, String)>>,
+    gc_by_source: HashMap<String, BTreeSet<(i64, String)>>,
     metrics: MetricsWorker,
-    /// Optional in-memory registry of in-progress turns, shared between
-    /// every tracker and the API handler. When present, every `ingest_at`
-    /// upserts a snapshot into the registry, and every finalize /
-    /// sweep / flush removes the entry. `None` is used by tests that
-    /// don't care about the snapshot path.
     active_registry: Option<ActiveTraceRegistry>,
 }
 
@@ -144,10 +253,7 @@ impl TurnTracker {
         Self::with_registry(config, metrics, None)
     }
 
-    /// Variant that wires an [`ActiveTraceRegistry`] into the tracker so
-    /// the API can read in-progress snapshots without going through the
-    /// DB or a channel fan-out. Pipelines call this; tests that don't
-    /// exercise the snapshot path use [`Self::new`].
+    /// Share in-progress snapshots with the API without persisting each update.
     pub fn with_registry(
         config: TrackerConfig,
         metrics: MetricsWorker,
@@ -156,42 +262,40 @@ impl TurnTracker {
         Self {
             config,
             buffers: HashMap::new(),
+            pending_count: 0,
             virtual_now_by_source: HashMap::new(),
+            global_virtual_now: 0,
+            dirty_sources: HashSet::new(),
             last_sweep_us: 0,
+            grace_deadlines: BTreeSet::new(),
+            idle_by_source: HashMap::new(),
+            gc_by_source: HashMap::new(),
             metrics,
             active_registry,
         }
     }
 
-    /// Total pending calls across every buffer.
+    /// Total pending calls, also used after every stage input for the gauge.
     pub fn active_count(&self) -> usize {
-        self.buffers
-            .values()
-            .map(|b| b.pending.values().map(|v| v.len()).sum::<usize>())
-            .sum()
+        self.pending_count
     }
 
-    /// Bump the per-source event-time watermark to `max(current, ts)` and
-    /// return the new value.
     fn bump_event_time(&mut self, source_id: &str, ts: i64) -> i64 {
-        let e = self
+        let watermark = self
             .virtual_now_by_source
             .entry(source_id.to_string())
             .or_insert(0);
-        *e = (*e).max(ts);
-        *e
+        *watermark = (*watermark).max(ts);
+        self.global_virtual_now = self.global_virtual_now.max(*watermark);
+        self.dirty_sources.insert(source_id.to_string());
+        *watermark
     }
 
-    /// Ingest one agent-attributed, completed call using the current wall-clock.
     pub fn ingest(&mut self, ic: AgentCall) -> Vec<TurnEvent> {
         self.ingest_at(ic, Instant::now())
     }
 
-    /// Ingest with an injectable wall-clock (tests).
-    ///
-    /// Event-time watermark is bumped on the **call's own `source_id`** only;
-    /// grace timestamps are wall-clock. Together this ensures that no activity
-    /// outside this `(source_id, session_id)` can shrink its grace window.
+    /// Injectable wall-clock; event-time advances only for the call's source.
     pub fn ingest_at(&mut self, ic: AgentCall, now_wall: Instant) -> Vec<TurnEvent> {
         let arrival_ts = ic
             .call
@@ -199,224 +303,165 @@ impl TurnTracker {
             .or(ic.call.response_time)
             .unwrap_or(ic.call.request_time);
         let source_id = ic.call.source_id.clone();
-        let session_id = ic.agent.session_id.clone();
         let virtual_now = self.bump_event_time(&source_id, arrival_ts);
         self.metrics.counter(Metric::TurnCallsIngested).inc();
-
-        // Auxiliary one-shots (e.g., claude-cli session-title) bypass turn
-        // assembly entirely. They still flow to storage independently.
         if ic.agent.is_auxiliary {
             self.metrics.counter(Metric::TurnCallsAuxiliary).inc();
-            return self.flush_ready_buffers(now_wall);
-        }
-
-        let key = (source_id.clone(), session_id.clone());
-        let buf = self.buffers.entry(key).or_default();
-
-        if let Some(hw) = buf.last_finalized_request_time {
-            if ic.call.request_time < hw {
+        } else {
+            let key = (source_id.clone(), ic.agent.session_id.clone());
+            let buf = self.buffers.entry(key.clone()).or_default();
+            if buf
+                .last_finalized_request_time
+                .is_some_and(|hw| ic.call.request_time < hw)
+            {
                 self.metrics.counter(Metric::TurnCallsDroppedLate).inc();
-                return self.flush_ready_buffers(now_wall);
-            }
-        }
-
-        // Main-agent terminal = sub-agent layering filter ANDed with the raw
-        // protocol-terminal verdict from h-llm. Same composition pattern as
-        // the user-start check in `emit_or_discard`.
-        let is_terminal = ic.agent.subagent_name.is_none() && ic.agent.is_turn_terminal;
-        let request_time = ic.call.request_time;
-        buf.pending
-            .entry(request_time)
-            .or_default()
-            .push(BufferedCall {
-                ic,
-                arrived_at_wall: now_wall,
-                is_terminal,
-            });
-        buf.last_activity_us = virtual_now;
-        if is_terminal && buf.grace_started_at_wall.is_none() {
-            buf.grace_started_at_wall = Some(now_wall);
-        }
-
-        // Mint a stable `turn_id` for this in-progress turn the first time we
-        // see a call after the previous turn finalized. Reused by every
-        // registry snapshot AND by the eventual persisted `Completed`, so the
-        // `agent_turns` row's `turn_id` matches the in-progress entry the
-        // console has been showing. Cleared by `emit_or_discard` after
-        // finalize so the next ingest mints a fresh one.
-        if buf.current_turn_id.is_none() {
-            buf.current_turn_id = Some(Uuid::now_v7().to_string());
-        }
-
-        // Refresh the registry's snapshot for this turn. Cheap (one HashMap
-        // upsert + an Trace alloc); skipped if no registry is wired (e.g.
-        // tests via `TurnTracker::new`).
-        self.refresh_active_snapshot(&source_id, &session_id);
-
-        self.flush_ready_buffers(now_wall)
-    }
-
-    /// Build the in-progress Trace snapshot for a given session and
-    /// upsert it into the active registry. Truncates the partition at the
-    /// first main-agent terminal so multi-turn buffers don't mix two
-    /// turns' state into one snapshot. Applies the same discard rule as
-    /// `emit_or_discard` so we don't leak phantom in-progress rows for
-    /// sub-agent-only filler sessions.
-    fn refresh_active_snapshot(&self, source_id: &str, session_id: &str) {
-        let registry = match &self.active_registry {
-            Some(r) => r,
-            None => return,
-        };
-        let buf = match self
-            .buffers
-            .get(&(source_id.to_string(), session_id.to_string()))
-        {
-            Some(b) => b,
-            None => return,
-        };
-        let turn_id = match &buf.current_turn_id {
-            Some(id) => id.clone(),
-            None => return,
-        };
-
-        // Partition: calls up to and including the first main-agent terminal.
-        let partition: Vec<&AgentCall> = {
-            let mut sorted: Vec<&BufferedCall> = buf.pending.values().flatten().collect();
-            sorted.sort_by_key(|bc| bc.ic.call.request_time);
-            let mut acc: Vec<&AgentCall> = Vec::with_capacity(sorted.len());
-            for bc in sorted {
-                acc.push(&bc.ic);
-                if bc.is_terminal {
-                    break;
+            } else {
+                let order = (ic.call.request_time, buf.next_sequence);
+                buf.next_sequence += 1;
+                let ordered = buf
+                    .pending
+                    .last_key_value()
+                    .is_none_or(|(last, _)| *last < order);
+                let is_terminal = ic.agent.subagent_name.is_none() && ic.agent.is_turn_terminal;
+                if is_terminal {
+                    buf.terminals.insert(order, now_wall);
                 }
+                buf.pending.insert(
+                    order,
+                    BufferedCall {
+                        ic: ic.into(),
+                        is_terminal,
+                    },
+                );
+                buf.last_activity_us = virtual_now;
+                self.pending_count += 1;
+                if let Some(registry) = &self.active_registry {
+                    append_active_snapshot(&key, buf, order, ordered, registry);
+                }
+                self.reindex(&key);
             }
-            acc
-        };
-        if partition.is_empty() {
-            return;
         }
-        // Same discard rule as emit_or_discard — only show in-progress rows
-        // whose partition has a main-agent user_turn_start, OR (PID fallback)
-        // whose calls share eBPF process attribution when the turn's opening
-        // call was missed. Without this, a sub-agent dispatch's first call
-        // (which carries `is_user_turn_start=Some(true)` AND
-        // `subagent_name=Some(_)`) would produce a phantom row that finalize
-        // will eventually drop — the sub-agent guard in both predicates still
-        // filters those out. Metric is bumped only at finalize (emit_or_discard),
-        // not here — this refresh runs on every ingest and would double-count.
-        let has_user_start = partition.iter().any(|ic| main_agent_user_turn_start(ic));
-        let kept_by_pid =
-            !has_user_start && partition_has_pid_attribution(partition.iter().copied());
-        if !(has_user_start || kept_by_pid) {
-            return;
-        }
-
-        let mut snap = build_turn(
-            &partition,
-            Some(turn_id.clone()),
-            Some(TraceStatus::InProgress),
-        );
-        snap.source_id = source_id.to_string();
-        snap.session_id = session_id.to_string();
-
-        if let Ok(mut map) = registry.write() {
-            map.insert(turn_id, snap);
-        }
-    }
-
-    /// Read-side helper used by tests to inspect the registry contents
-    /// without going through the lock directly. Returns a clone of every
-    /// in-progress snapshot currently registered. Production reads happen
-    /// in `h-api` directly against the `ActiveTraceRegistry` Arc.
-    pub fn snapshot_active(&self) -> Vec<Trace> {
-        match &self.active_registry {
-            Some(reg) => reg
-                .read()
-                .map(|map| map.values().cloned().collect())
-                .unwrap_or_default(),
-            None => Vec::new(),
-        }
-    }
-
-    /// Walk every buffer; for each whose front-pending terminal's grace has
-    /// expired (by wall-clock), hand off to `finalize_session` to emit one or
-    /// more turns.
-    fn flush_ready_buffers(&mut self, now_wall: Instant) -> Vec<TurnEvent> {
-        let grace = self.config.grace;
-
-        let ready_keys: Vec<(String, String)> = self
-            .buffers
-            .iter()
-            .filter_map(|(k, b)| match b.grace_started_at_wall {
-                Some(started) if now_wall.duration_since(started) >= grace => Some(k.clone()),
-                _ => None,
-            })
-            .collect();
-
-        let mut events = Vec::new();
-        for key in ready_keys {
-            let buf = self.buffers.get_mut(&key).expect("key just listed");
-            finalize_session(
-                &key.0,
-                &key.1,
-                buf,
-                now_wall,
-                grace,
-                &self.metrics,
-                &mut events,
-            );
-        }
-        self.gc_buffers();
-        self.drop_completed_from_registry(&events);
+        let events = self.flush_ready_buffers(now_wall);
+        self.gc_buffers(&source_id);
         events
     }
 
-    /// After any Completed turn is emitted, drop its in-progress entry
-    /// from the registry — the persisted DB row replaces it in the API's
-    /// UNION view, so leaving the snapshot would double-count. Idempotent;
-    /// safe to call with stacked-partition turn_ids that were never in
-    /// the registry.
-    fn drop_completed_from_registry(&self, events: &[TurnEvent]) {
-        let registry = match &self.active_registry {
-            Some(r) => r,
-            None => return,
-        };
-        let mut map = match registry.write() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        for ev in events {
-            let TurnEvent::Completed(t) = ev;
-            map.remove(&t.turn_id);
+    /// Each buffer has at most one entry in each relevant deadline index.
+    /// Remove replaced entries rather than accumulating stale heap nodes.
+    fn reindex(&mut self, key: &SessionKey) {
+        let buf = self
+            .buffers
+            .get_mut(key)
+            .expect("buffer exists while indexing");
+        let grace = buf
+            .terminals
+            .first_key_value()
+            .and_then(|(_, arrived)| arrived.checked_add(self.config.grace));
+        if grace != buf.grace_deadline {
+            if let Some(old) = buf.grace_deadline.take() {
+                self.grace_deadlines.remove(&(old, key.clone()));
+            }
+            if let Some(deadline) = grace {
+                self.grace_deadlines.insert((deadline, key.clone()));
+            }
+            buf.grace_deadline = grace;
+        }
+        let idle =
+            (!buf.pending.is_empty() && buf.terminals.is_empty()).then_some(buf.last_activity_us);
+        if idle != buf.idle_activity {
+            // Grace may expose an already-idle tail while another source is
+            // driving this mutation. Reconsider its unchanged watermark too.
+            self.dirty_sources.insert(key.0.clone());
+            let index = self.idle_by_source.entry(key.0.clone()).or_default();
+            if let Some(old) = buf.idle_activity.take() {
+                index.remove(&(old, key.1.clone()));
+            }
+            if let Some(activity) = idle {
+                index.insert((activity, key.1.clone()));
+            }
+            buf.idle_activity = idle;
+        }
+        let gc = (buf.pending.is_empty() && buf.last_finalized_request_time.is_some())
+            .then_some(buf.last_activity_us);
+        if gc != buf.gc_activity {
+            let index = self.gc_by_source.entry(key.0.clone()).or_default();
+            if let Some(old) = buf.gc_activity.take() {
+                index.remove(&(old, key.1.clone()));
+            }
+            if let Some(activity) = gc {
+                index.insert((activity, key.1.clone()));
+            }
+            buf.gc_activity = gc;
         }
     }
 
-    /// Drop fully-drained buffers whose `last_activity_us` is well past the
-    /// idle horizon (measured against **their own source's** virtual_now, so
-    /// a quiet source's old buffers aren't gc'd because another source has
-    /// moved on). Past `2 × idle_timeout_us` we lose the orphan guard for
-    /// that session — far longer than any plausible reorder.
-    fn gc_buffers(&mut self) {
-        let cfg_idle = self.config.idle_timeout_us;
-        let vn_by_source = &self.virtual_now_by_source;
-        self.buffers.retain(|(source_id, _), b| {
-            let vn = vn_by_source.get(source_id).copied().unwrap_or(0);
-            let cutoff = vn.saturating_sub(2 * cfg_idle);
-            !(b.pending.is_empty()
-                && b.last_finalized_request_time.is_some()
-                && b.last_activity_us < cutoff)
-        });
+    /// Registry reads are cloned only at the read boundary, never on append.
+    pub fn snapshot_active(&self) -> Vec<Trace> {
+        self.active_registry
+            .as_ref()
+            .and_then(|reg| reg.read().ok().map(|map| map.values().cloned().collect()))
+            .unwrap_or_default()
     }
 
-    /// Advance virtual time using a heartbeat forwarded through the pipeline.
-    /// Bumps only the event-time watermark of **this source**; grace is
-    /// evaluated against wall-clock, so a busy source cannot fast-forward a
-    /// quiet source's grace window.
+    fn flush_ready_buffers(&mut self, now_wall: Instant) -> Vec<TurnEvent> {
+        let mut events = Vec::new();
+        while self
+            .grace_deadlines
+            .first()
+            .is_some_and(|(deadline, _)| *deadline <= now_wall)
+        {
+            let (_, key) = self
+                .grace_deadlines
+                .pop_first()
+                .expect("deadline just observed");
+            count_work!(session_visits, 1);
+            let buf = self.buffers.get_mut(&key).expect("indexed buffer exists");
+            buf.grace_deadline = None;
+            self.pending_count -= finalize_session(
+                &key,
+                buf,
+                now_wall,
+                self.config.grace,
+                false,
+                &self.metrics,
+                self.active_registry.as_ref(),
+                &mut events,
+            );
+            // A heartbeat may be the last input: publish the tail right here.
+            if let Some(registry) = &self.active_registry {
+                rebuild_active_snapshot(&key, buf, registry);
+            }
+            self.reindex(&key);
+            self.gc_buffers(&key.0);
+        }
+        events
+    }
+
+    /// Only empty buffers on a source whose watermark moved can become old.
+    fn gc_buffers(&mut self, source_id: &str) {
+        let watermark = self
+            .virtual_now_by_source
+            .get(source_id)
+            .copied()
+            .unwrap_or(0);
+        let cutoff = watermark.saturating_sub(self.config.idle_timeout_us.saturating_mul(2));
+        let Some(index) = self.gc_by_source.get_mut(source_id) else {
+            return;
+        };
+        while index
+            .first()
+            .is_some_and(|(activity, _)| *activity < cutoff)
+        {
+            let (_, session) = index.pop_first().expect("entry just observed");
+            count_work!(session_visits, 1);
+            self.buffers.remove(&(source_id.to_string(), session));
+        }
+    }
+
     pub fn advance_time(&mut self, ts: i64, source_id: &str) -> Vec<TurnEvent> {
         self.advance_time_at(ts, source_id, Instant::now())
     }
 
-    /// Same as [`advance_time`], with an injectable wall-clock (tests).
     pub fn advance_time_at(
         &mut self,
         ts: i64,
@@ -426,162 +471,203 @@ impl TurnTracker {
         self.metrics.counter(Metric::TurnHeartbeatsReceived).inc();
         self.bump_event_time(source_id, ts);
         let mut events = self.flush_ready_buffers(now_wall);
-        // Sweep is pure event-time logic — no wall-clock variant needed.
+        self.gc_buffers(source_id);
         events.extend(self.sweep());
         events
     }
 
-    /// Idle fallback: drain buffers that hold no terminal call and whose
-    /// newest call is older than `idle_timeout_us` in their own source's
-    /// event-time. Discard rule applies.
-    ///
-    /// Event-time only — no wall-clock input. Callers with a wall-clock in
-    /// hand (test-driven `advance_time_at`) don't need an `_at` variant
-    /// because sweep never consults wall-clock.
+    /// Preserve the global sweep throttle; inspect only changed sources and
+    /// idle deadlines that can actually expire under each source's own clock.
     pub fn sweep(&mut self) -> Vec<TurnEvent> {
-        // Throttle: use the max across all per-source watermarks. sweep only
-        // runs at most once per `sweep_interval_us` of global progress — this
-        // is a coarse rate limiter, not a correctness-critical clock.
-        let global_virtual_now = self
-            .virtual_now_by_source
-            .values()
-            .copied()
-            .max()
-            .unwrap_or(0);
-        if global_virtual_now - self.last_sweep_us < self.config.sweep_interval_us {
+        if self.global_virtual_now - self.last_sweep_us < self.config.sweep_interval_us {
             return Vec::new();
         }
-        self.last_sweep_us = global_virtual_now;
-        let cfg_idle = self.config.idle_timeout_us;
-
-        let candidates: Vec<(String, String)> = {
-            let vn_by_source = &self.virtual_now_by_source;
-            self.buffers
-                .iter()
-                .filter(|((source_id, _), b)| {
-                    let vn = vn_by_source.get(source_id).copied().unwrap_or(0);
-                    !b.pending.is_empty()
-                        && !b.pending.values().flatten().any(|bc| bc.is_terminal)
-                        && b.last_activity_us < vn - cfg_idle
-                })
-                .map(|(k, _)| k.clone())
-                .collect()
-        };
-
+        self.last_sweep_us = self.global_virtual_now;
+        let sources: Vec<String> = self.dirty_sources.drain().collect();
         let mut events = Vec::new();
-        for key in candidates {
-            let buf = match self.buffers.get_mut(&key) {
-                Some(b) => b,
-                None => continue,
-            };
-            let drained: Vec<BufferedCall> = std::mem::take(&mut buf.pending)
-                .into_values()
-                .flatten()
-                .collect();
-            if drained.is_empty() {
-                continue;
+        for source in sources {
+            let watermark = self
+                .virtual_now_by_source
+                .get(&source)
+                .copied()
+                .unwrap_or(0);
+            let cutoff = watermark - self.config.idle_timeout_us;
+            loop {
+                let candidate = self.idle_by_source.get_mut(&source).and_then(|index| {
+                    if index
+                        .first()
+                        .is_some_and(|(activity, _)| *activity < cutoff)
+                    {
+                        index.pop_first()
+                    } else {
+                        None
+                    }
+                });
+                let Some((_, session)) = candidate else {
+                    break;
+                };
+                count_work!(session_visits, 1);
+                let key = (source.clone(), session);
+                let buf = self.buffers.get_mut(&key).expect("indexed buffer exists");
+                buf.idle_activity = None;
+                self.pending_count -= drain_tail(
+                    &key,
+                    buf,
+                    &self.metrics,
+                    self.active_registry.as_ref(),
+                    &mut events,
+                    FinalizeKind::Idle,
+                );
+                self.reindex(&key);
             }
-            let max_request_time = drained
-                .iter()
-                .map(|bc| bc.ic.call.request_time)
-                .max()
-                .expect("non-empty");
-            buf.last_finalized_request_time = Some(max_request_time);
-            buf.grace_started_at_wall = None;
-            // Reuse the in-progress turn_id so the persisted Incomplete
-            // turn shares the same id the registry has been advertising.
-            // The registry entry will be dropped at the end of this fn.
-            let turn_id_override = buf.current_turn_id.take();
-
-            // sweep already counts itself via FinalizeKind::Idle inside
-            // emit_or_discard; the returned bool isn't needed here.
-            let _ = emit_or_discard(
-                &key.0,
-                &key.1,
-                &drained,
-                turn_id_override,
-                &self.metrics,
-                &mut events,
-                FinalizeKind::Idle,
-            );
+            self.gc_buffers(&source);
         }
-        self.gc_buffers();
-        self.drop_completed_from_registry(&events);
         events
     }
 
-    /// EOF / shutdown drain using the current wall-clock.
     pub fn flush_all(&mut self) -> Vec<TurnEvent> {
         self.flush_all_at(Instant::now())
     }
 
-    /// EOF / shutdown drain with an injectable wall-clock (tests). Force
-    /// every pending terminal past its grace, then emit any remaining
-    /// non-terminal tail (subject to discard rule).
+    /// EOF forces terminal partitions past grace, then drains incomplete tails.
     pub fn flush_all_at(&mut self, now_wall: Instant) -> Vec<TurnEvent> {
-        let mut keys: Vec<(String, String)> = self.buffers.keys().cloned().collect();
+        let mut keys: Vec<SessionKey> = self.buffers.keys().cloned().collect();
         keys.sort();
-        // Force all terminals past their grace by advancing wall-clock beyond
-        // any pending terminal's arrival + grace. `grace + 1ns` off now_wall
-        // is enough because new arrivals at/after `now_wall` can't be in the
-        // buffer yet.
-        let force_wall = now_wall
-            .checked_add(self.config.grace)
-            .and_then(|t| t.checked_add(Duration::from_nanos(1)))
-            .unwrap_or(now_wall);
-        let grace = self.config.grace;
-
         let mut events = Vec::new();
         for key in keys {
-            // Step 1: drive the terminal-bounded partitions to finalize.
-            {
-                let buf = self.buffers.get_mut(&key).expect("listed above");
-                finalize_session(
-                    &key.0,
-                    &key.1,
-                    buf,
-                    force_wall,
-                    grace,
-                    &self.metrics,
-                    &mut events,
-                );
-            }
-            // Step 2: drain any non-terminal tail as Incomplete (or discard).
-            let buf = self.buffers.get_mut(&key).expect("listed above");
-            let drained: Vec<BufferedCall> = std::mem::take(&mut buf.pending)
-                .into_values()
-                .flatten()
-                .collect();
-            if drained.is_empty() {
-                continue;
-            }
-            let max_request_time = drained
-                .iter()
-                .map(|bc| bc.ic.call.request_time)
-                .max()
-                .expect("non-empty");
-            buf.last_finalized_request_time = Some(max_request_time);
-            buf.grace_started_at_wall = None;
-            // Step 1's finalize_session may already have consumed
-            // current_turn_id; if any non-terminal tail is still here it
-            // belongs to a turn that the shutdown caught mid-flight. Reuse
-            // the id when present so the API's UNION view doesn't briefly
-            // show two rows (in-progress + Incomplete) for the same turn.
-            let turn_id_override = buf.current_turn_id.take();
-            // flush_all's non-terminal tail doesn't have a dedicated counter
-            // beyond TurnsCompleted (bumped inside emit_or_discard).
-            let _ = emit_or_discard(
-                &key.0,
-                &key.1,
-                &drained,
-                turn_id_override,
+            let buf = self.buffers.get_mut(&key).expect("listed buffer exists");
+            self.pending_count -= finalize_session(
+                &key,
+                buf,
+                now_wall,
+                self.config.grace,
+                true,
                 &self.metrics,
+                self.active_registry.as_ref(),
+                &mut events,
+            );
+            self.pending_count -= drain_tail(
+                &key,
+                buf,
+                &self.metrics,
+                self.active_registry.as_ref(),
                 &mut events,
                 FinalizeKind::Flush,
             );
+            self.reindex(&key);
         }
-        self.drop_completed_from_registry(&events);
         events
+    }
+}
+
+impl Drop for TurnTracker {
+    fn drop(&mut self) {
+        if let Some(registry) = &self.active_registry {
+            if let Ok(mut map) = registry.write() {
+                for buf in self.buffers.values() {
+                    for id in buf.turn_ids.values() {
+                        map.remove(id);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn append_active_snapshot(
+    key: &SessionKey,
+    buf: &mut SessionBuffer,
+    order: CallOrder,
+    ordered: bool,
+    registry: &ActiveTraceRegistry,
+) {
+    if ordered {
+        if let Some(head) = &mut buf.head {
+            // Ordered tail calls cannot change a terminal-bounded head.
+            if head.closed {
+                return;
+            }
+            let call = &buf.pending.get(&order).expect("new call exists").ic;
+            count_work!(snapshot_visits, 1);
+            if let Some(id) = &head.turn_id {
+                if let Ok(mut map) = registry.write() {
+                    if let Some(trace) = map.get_mut(id) {
+                        head.rollup.append(trace, call);
+                        trace.status = TraceStatus::InProgress;
+                        head.closed =
+                            call.agent.subagent_name.is_none() && call.agent.is_turn_terminal;
+                        return;
+                    }
+                }
+            } else {
+                head.rollup.observe_eligibility(call);
+                head.closed = call.agent.subagent_name.is_none() && call.agent.is_turn_terminal;
+                if !head.rollup.eligible() {
+                    return;
+                }
+            }
+        }
+    }
+    rebuild_active_snapshot(key, buf, registry);
+}
+
+fn rebuild_active_snapshot(
+    key: &SessionKey,
+    buf: &mut SessionBuffer,
+    registry: &ActiveTraceRegistry,
+) {
+    let old_id = buf.head.take().and_then(|head| head.turn_id);
+    let mut head = HeadSnapshot::default();
+    let mut calls = Vec::new();
+    let mut last_order = None;
+    let mut eligibility_anchor = None;
+    for (order, call) in &buf.pending {
+        calls.push(&call.ic);
+        last_order = Some(*order);
+        head.rollup.observe_eligibility(&call.ic);
+        if eligibility_anchor.is_none() && head.rollup.eligible() {
+            eligibility_anchor = Some(*order);
+        }
+        if call.is_terminal {
+            head.closed = true;
+            break;
+        }
+    }
+    count_work!(snapshot_visits, calls.len());
+    let mut snapshot = None;
+    if head.rollup.eligible() {
+        let end = last_order.expect("eligible head is nonempty");
+        let id = match buf.turn_ids.range(..=end).next() {
+            Some((_, id)) => id.clone(),
+            None => {
+                let id = Uuid::now_v7().to_string();
+                // An ineligible prefix may later be discarded independently;
+                // reserve the ID at the call that made this head eligible.
+                buf.turn_ids.insert(
+                    eligibility_anchor.expect("eligible head has an eligibility-bearing call"),
+                    id.clone(),
+                );
+                id
+            }
+        };
+        let (mut trace, rollup) =
+            build_turn_with_rollup(&calls, Some(id.clone()), Some(TraceStatus::InProgress));
+        trace.source_id = key.0.clone();
+        trace.session_id = key.1.clone();
+        head.rollup = rollup;
+        head.turn_id = Some(id);
+        snapshot = Some(trace);
+    }
+    if let Ok(mut map) = registry.write() {
+        if let Some(id) = old_id {
+            map.remove(&id);
+        }
+        if let Some(trace) = snapshot {
+            map.insert(trace.turn_id.clone(), trace);
+        }
+    }
+    if !calls.is_empty() {
+        buf.head = Some(head);
     }
 }
 
@@ -591,90 +677,93 @@ enum FinalizeKind {
     Flush,
 }
 
-/// Loop-emit one turn per pending main-agent terminal whose own grace has
-/// expired, partitioning at each terminal's `request_time`. Stops as soon
-/// as the next pending terminal still sits inside its grace window, and
-/// reseats `buf.grace_started_at_wall` to that next terminal's arrival.
+/// Retire IDs on partition removal, including discarded partitions. IDs whose
+/// anchors are in a later partition remain reserved (but may be hidden).
+fn retire_partition_ids(
+    buf: &mut SessionBuffer,
+    boundary: CallOrder,
+    registry: Option<&ActiveTraceRegistry>,
+) -> Option<String> {
+    let remaining = buf.turn_ids.split_off(&boundary);
+    let retired = std::mem::replace(&mut buf.turn_ids, remaining);
+    buf.head = None;
+    if let Some(registry) = registry {
+        if let Ok(mut map) = registry.write() {
+            for id in retired.values() {
+                map.remove(id);
+            }
+        }
+    }
+    retired.into_values().next()
+}
+
 fn finalize_session(
-    source_id: &str,
-    session_id: &str,
+    key: &SessionKey,
     buf: &mut SessionBuffer,
     now_wall: Instant,
     grace: Duration,
+    force: bool,
     metrics: &MetricsWorker,
+    registry: Option<&ActiveTraceRegistry>,
     events: &mut Vec<TurnEvent>,
-) {
-    loop {
-        let mut sorted: Vec<&BufferedCall> = buf.pending.values().flatten().collect();
-        sorted.sort_by_key(|bc| bc.ic.call.request_time);
-        if sorted.is_empty() {
-            buf.grace_started_at_wall = None;
-            return;
+) -> usize {
+    let mut drained_count = 0;
+    while let Some((&(terminal_ts, _), &arrived)) = buf.terminals.first_key_value() {
+        count_work!(terminal_visits, 1);
+        if !force && now_wall.saturating_duration_since(arrived) < grace {
+            break;
         }
-
-        let terminal_idx = sorted.iter().position(|bc| bc.is_terminal);
-        let idx = match terminal_idx {
-            None => {
-                buf.grace_started_at_wall = None;
-                return;
-            }
-            Some(i) => i,
-        };
-        let front_arrived = sorted[idx].arrived_at_wall;
-        if now_wall.duration_since(front_arrived) < grace {
-            // Reseat grace clock to *this* terminal's arrival — earlier
-            // terminals may already have been consumed in prior iterations.
-            buf.grace_started_at_wall = Some(front_arrived);
-            return;
-        }
-
-        let terminal_ts = sorted[idx].ic.call.request_time;
-        // Partition: every pending key ≤ terminal_ts → this turn.
-        let turn_keys: Vec<i64> = buf.pending.range(..=terminal_ts).map(|(k, _)| *k).collect();
-        let mut turn_calls: Vec<BufferedCall> = Vec::new();
-        for k in turn_keys {
-            if let Some(v) = buf.pending.remove(&k) {
-                turn_calls.extend(v);
-            }
-        }
-
-        // `emit_or_discard` returns whether this partition actually produced
-        // a Completed event; the discard rule can drop partitions with no
-        // user_turn_start. We must NOT inspect `events.last()` here because
-        // the loop may have already pushed a Completed in a previous
-        // iteration, which would falsely bump the grace counter for a
-        // discarded partition.
-        //
-        // First pass through the loop: hand the buffer's in-progress
-        // current_turn_id to emit_or_discard so the persisted Completed
-        // shares the id with the active-registry snapshot. Subsequent
-        // partitions in the same buffer are independent turns that never
-        // had an in-progress entry, so they get fresh UUIDs (None →
-        // build_turn mints).
-        let turn_id_override = buf.current_turn_id.take();
-        let emitted = emit_or_discard(
-            source_id,
-            session_id,
-            &turn_calls,
-            turn_id_override,
+        // Keep existing timestamp-bucket finalization semantics, including all
+        // equal-timestamp calls in their stable insertion order.
+        let boundary = (terminal_ts, u64::MAX);
+        let remaining = buf.pending.split_off(&boundary);
+        let drained: Vec<BufferedCall> = std::mem::replace(&mut buf.pending, remaining)
+            .into_values()
+            .collect();
+        buf.terminals = buf.terminals.split_off(&boundary);
+        drained_count += drained.len();
+        let id = retire_partition_ids(buf, boundary, registry);
+        if emit_or_discard(
+            &key.0,
+            &key.1,
+            &drained,
+            id,
             metrics,
             events,
-            FinalizeKind::Flush, // grace-driven; only bump grace counter if actually emitted
-        );
-        if emitted {
+            FinalizeKind::Flush,
+        ) {
             metrics.counter(Metric::TurnClosedByGrace).inc();
         }
-
         buf.last_finalized_request_time = Some(terminal_ts);
-        // Loop: the next iteration recomputes the next pending terminal.
     }
+    drained_count
+}
+
+fn drain_tail(
+    key: &SessionKey,
+    buf: &mut SessionBuffer,
+    metrics: &MetricsWorker,
+    registry: Option<&ActiveTraceRegistry>,
+    events: &mut Vec<TurnEvent>,
+    kind: FinalizeKind,
+) -> usize {
+    if buf.pending.is_empty() {
+        return 0;
+    }
+    let max_time = buf.pending.last_key_value().expect("nonempty").0 .0;
+    let drained: Vec<BufferedCall> = std::mem::take(&mut buf.pending).into_values().collect();
+    buf.terminals.clear();
+    buf.last_finalized_request_time = Some(max_time);
+    let id = retire_partition_ids(buf, (i64::MAX, u64::MAX), registry);
+    let _ = emit_or_discard(&key.0, &key.1, &drained, id, metrics, events, kind);
+    drained.len()
 }
 
 /// A main-agent call that opens a user turn: `is_user_turn_start == Some(true)`
 /// AND not a sub-agent. The sub-agent guard prevents a sub-agent dispatch
 /// (whose body looks like a fresh user message) from satisfying a partition's
 /// "needs a main-agent user start" requirement on its own.
-fn main_agent_user_turn_start(ic: &AgentCall) -> bool {
+fn main_agent_user_turn_start(ic: &TurnCall) -> bool {
     ic.agent.subagent_name.is_none() && ic.agent.is_user_turn_start == Some(true)
 }
 
@@ -687,11 +776,11 @@ fn main_agent_user_turn_start(ic: &AgentCall) -> bool {
 /// must still be dropped even if the calls happen to carry a PID.
 fn partition_has_pid_attribution<'a, I>(calls: I) -> bool
 where
-    I: IntoIterator<Item = &'a AgentCall>,
+    I: IntoIterator<Item = &'a TurnCall>,
 {
     calls
         .into_iter()
-        .any(|ic| ic.agent.subagent_name.is_none() && ic.call.process.is_some())
+        .any(|ic| ic.agent.subagent_name.is_none() && ic.call.has_process)
 }
 
 /// Apply the discard rule and emit (or count-and-drop) one turn per drained
@@ -727,10 +816,8 @@ fn emit_or_discard(
     // `is_user_turn_start=Some(true)` *and* `subagent_name=Some(_)`; without
     // the sub-agent guard here those would slip through and produce phantom
     // "Incomplete with user_input=None" turns.
-    let refs: Vec<&AgentCall> = calls.iter().map(|bc| &bc.ic).collect();
-    let has_user_start = refs
-        .iter()
-        .any(|ic| main_agent_user_turn_start(ic));
+    let refs: Vec<&TurnCall> = calls.iter().map(|bc| &bc.ic).collect();
+    let has_user_start = refs.iter().any(|ic| main_agent_user_turn_start(ic));
     // PID fallback: when no main-agent user-turn-start survived into this
     // partition (typically because the eBPF source missed the turn's opening
     // call — the only call whose `messages[-1]` is user text rather than a
@@ -749,6 +836,7 @@ fn emit_or_discard(
         return false;
     }
 
+    count_work!(final_visits, refs.len());
     let mut turn = build_turn(&refs, turn_id_override, None);
     // The buffer key is authoritative for source/session — call.source_id
     // can legitimately be empty in tests; identity.session_id may differ
@@ -763,237 +851,18 @@ fn emit_or_discard(
     true
 }
 
-fn push_unique(list: &mut Vec<String>, value: String) {
-    if !list.iter().any(|v| v == &value) {
-        list.push(value);
-    }
-}
-
-/// Pure constructor over a request_time-sorted partition.
-///
-/// `turn_id_override`: caller-supplied id. Used by the in-progress
-/// snapshot path so every snapshot for the same in-flight turn shares
-/// one id, and the eventual finalized `Trace` carries the same id
-/// the registry has been advertising. `None` mints a fresh UUID.
-///
-/// `status_override`: forces a status. Used by the in-progress snapshot
-/// path to pin `InProgress` even when the partition's terminal call has
-/// already landed (which can happen briefly during the grace window —
-/// the user shouldn't see the row flip via a snapshot; that transition
-/// belongs to the persisted Completed). `None` falls back to derived
-/// status (Complete iff a main-agent terminal is in the partition;
-/// Incomplete otherwise).
-///
-/// Turn status and `final_*` are both derived from the composed main-agent
-/// terminal pick — `agent.subagent_name.is_none() && agent.is_turn_terminal`,
-/// where the protocol-terminal field is set at h-llm time. Profiles whose
-/// wire-level `finish_reason` cannot distinguish "final answer" from "tool
-/// roundtrip pending" (e.g. codex-cli over openai-responses, where every
-/// successful call reports `response.completed`) override
-/// `AgentProfile::is_turn_terminal` to inspect the body explicitly; the
-/// canonical decision lives upstream. For partitions drained via idle-sweep
-/// / EOF-flush with no terminal in the buffer, `final_*` stay `None` and
-/// status falls to `Incomplete`.
-fn build_turn(
-    calls: &[&AgentCall],
-    turn_id_override: Option<String>,
-    status_override: Option<TraceStatus>,
-) -> Trace {
-    assert!(!calls.is_empty(), "build_turn requires at least one call");
-    let first = calls[0];
-    let source_id = first.call.source_id.clone();
-    let session_id = first.agent.session_id.clone();
-    let agent_kind = first.agent.agent_kind.to_string();
-    let wire_api = first.call.wire_api.to_string();
-    let client_ip = first.call.client_ip;
-    let server_ip = first.call.server_ip;
-    let turn_id = turn_id_override.unwrap_or_else(|| Uuid::now_v7().to_string());
-
-    let start_time_us = first.call.request_time;
-    let end_time_us = calls
-        .iter()
-        .map(|ic| {
-            ic.call
-                .complete_time
-                .or(ic.call.response_time)
-                .unwrap_or(ic.call.request_time)
-        })
-        .max()
-        .expect("non-empty");
-    let duration_ms = ((end_time_us - start_time_us).max(0) / 1000) as u64;
-
-    let call_count = calls.len() as u32;
-    let span_ids: Vec<String> = calls.iter().map(|ic| ic.call.id.clone()).collect();
-
-    let mut models_used: Vec<String> = Vec::new();
-    let mut subagents_used: Vec<String> = Vec::new();
-    let mut total_input_tokens: u64 = 0;
-    let mut total_output_tokens: u64 = 0;
-    let mut total_cache_read_input_tokens: u64 = 0;
-    let mut total_cache_creation_input_tokens: u64 = 0;
-    for ic in calls {
-        push_unique(&mut models_used, ic.call.model.clone());
-        if let Some(sa) = ic.agent.subagent_name.as_ref() {
-            push_unique(&mut subagents_used, sa.clone());
-        }
-        if let Some(t) = ic.call.input_tokens {
-            total_input_tokens += t as u64;
-        }
-        if let Some(t) = ic.call.output_tokens {
-            total_output_tokens += t as u64;
-        }
-        if let Some(t) = ic.call.cache_read_input_tokens {
-            total_cache_read_input_tokens += t as u64;
-        }
-        if let Some(t) = ic.call.cache_creation_input_tokens {
-            total_cache_creation_input_tokens += t as u64;
-        }
-    }
-
-    // user_input: prefer the main-agent call flagged as user-turn-start.
-    // Fall back to any main-agent call whose body yielded user_input upstream.
-    let user_pick = calls
-        .iter()
-        .find(|ic| ic.agent.subagent_name.is_none() && ic.agent.is_user_turn_start == Some(true))
-        .or_else(|| {
-            calls
-                .iter()
-                .find(|ic| ic.agent.subagent_name.is_none() && ic.agent.user_input.is_some())
-        });
-    let (user_input_preview, user_call_id) = match user_pick {
-        Some(ic) => match ic.agent.user_input.as_deref() {
-            Some(text) => (
-                Some(truncate_preview(text, USER_INPUT_PREVIEW_CHARS)),
-                Some(ic.call.id.clone()),
-            ),
-            None => (None, None),
-        },
-        None => (None, None),
-    };
-
-    // Terminal pick: the main-agent call that actually closed this turn.
-    // Drives both `status` and `final_*`. `None` → turn is Incomplete (buffer
-    // was drained via sweep/flush before a terminal landed). Same
-    // sub-agent + protocol-terminal composition as in `ingest_at`.
-    let terminal: Option<&AgentCall> = calls
-        .iter()
-        .rev()
-        .find(|ic| ic.agent.subagent_name.is_none() && ic.agent.is_turn_terminal)
-        .copied();
-
-    // `terminal` is `Some` iff a real wire-level terminal landed before
-    // finalize. Wire-level vocabulary (`end_turn`, `max_tokens`, `refusal`,
-    // `completed`, …) lives entirely in `final_finish_reason` below; status
-    // is the lifecycle signal. `status_override` lets the in-progress
-    // snapshot path pin `InProgress` even when the terminal has already
-    // landed in the partition (which can happen briefly during the grace
-    // window — the row should flip to Complete only via the Completed
-    // event, never via an in-progress snapshot).
-    let status = status_override.unwrap_or_else(|| match terminal {
-        Some(_) => TraceStatus::Complete,
-        None => TraceStatus::Incomplete,
-    });
-
-    let (final_answer_preview, final_call_id, final_finish_reason) = match terminal {
-        Some(ic) => {
-            let preview = ic
-                .agent
-                .assistant_text
-                .as_deref()
-                .map(|t| truncate_preview(t, FINAL_ANSWER_PREVIEW_CHARS));
-            (
-                preview,
-                Some(ic.call.id.clone()),
-                ic.call.finish_reason.clone(),
-            )
-        }
-        None => (None, None, None),
-    };
-
-    // Agent-classification rollup across all calls in the partition.
-    // Topology precedence: Orchestrator > SubAgent > SingleAgent.
-    let mut surfaces: BTreeSet<ToolSurface> = BTreeSet::new();
-    let mut tool_call_total: u32 = 0;
-    let mut topology_rank: u8 = 0;
-    let mut topology: Option<AgentTopology> = None;
-    let mut suspicious: Vec<SuspiciousSkillRollup> = Vec::new();
-    for ic in calls {
-        if let Some(s) = ic.agent.tool_surface {
-            surfaces.insert(s);
-        }
-        tool_call_total = tool_call_total.saturating_add(ic.agent.tool_call_count);
-
-        if let Some(t) = ic.agent.agent_topology {
-            let rank = match t {
-                AgentTopology::Orchestrator => 2,
-                AgentTopology::SubAgent => 1,
-                AgentTopology::SingleAgent => 0,
-            };
-            if rank >= topology_rank {
-                topology_rank = rank;
-                topology = Some(t);
-            }
-        }
-
-        for sig in &ic.agent.suspicious_signals {
-            match sig {
-                SuspiciousSignal::UnknownToolName { name } => {
-                    suspicious.push(SuspiciousSkillRollup {
-                        tool_name: name.clone(),
-                        reason: "unknown_tool_name".to_string(),
-                    });
-                }
-            }
-        }
-    }
-    // Deduplicate suspicious by tool_name (keep first occurrence).
-    let mut seen: BTreeSet<String> = BTreeSet::new();
-    suspicious.retain(|s| seen.insert(s.tool_name.clone()));
-    let tool_surfaces: Vec<ToolSurface> = surfaces.into_iter().collect();
-
-    Trace {
-        source_id,
-        turn_id,
-        session_id,
-        wire_api,
-        agent_kind,
-        client_ip,
-        server_ip,
-        start_time_us,
-        end_time_us,
-        duration_ms,
-        call_count,
-        models_used,
-        subagents_used,
-        total_input_tokens,
-        total_output_tokens,
-        total_cache_read_input_tokens,
-        total_cache_creation_input_tokens,
-        total_cost_usd: None,
-        status,
-        final_finish_reason,
-        user_input_preview,
-        user_call_id,
-        final_answer_preview,
-        final_call_id,
-        span_ids,
-        metadata: serde_json::json!({}),
-        tool_surfaces,
-        tool_call_total,
-        agent_topology: topology,
-        suspicious_skills: suspicious,
-    }
-}
+#[cfg(test)]
+include!("tracker_reference.rs");
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::IpAddr;
-    use std::sync::Arc;
     use h_common::internal_metrics::MetricsSystem;
     use h_llm::agents;
     use h_llm::model::{AgentCall, AgentCallInfo, ApiType, LlmCall};
     use h_llm::wire_apis as wa;
+    use std::net::IpAddr;
+    use std::sync::Arc;
 
     fn test_metrics() -> MetricsWorker {
         let mut sys = MetricsSystem::new();
@@ -1188,6 +1057,212 @@ mod tests {
             .into_iter()
             .map(|TurnEvent::Completed(t)| t)
             .collect()
+    }
+
+    #[test]
+    fn ingest_releases_full_calls_and_preserves_turn_summary() {
+        // Keeping the incoming Arc in pending must fail this ownership contract:
+        // storage alone owns raw bodies/headers after the tracker ingests a call.
+        let registry = crate::model::new_active_trace_registry();
+        let mut tracker =
+            TurnTracker::with_registry(TrackerConfig::default(), test_metrics(), Some(registry));
+        let now = Instant::now();
+        for index in 0..2 {
+            let mut identified = crate::test_support::make_call(
+                if index == 0 { "opening" } else { "terminal" },
+                Some(if index == 0 {
+                    ToolSurface::Cli
+                } else {
+                    ToolSurface::Mcp
+                }),
+                2 + index,
+                &["odd-tool"],
+            );
+            let call = Arc::get_mut(&mut identified.call).unwrap();
+            call.source_id = "compact-source".into();
+            call.request_time = 1_000_000 + i64::from(index) * 1_000_000;
+            call.response_time = Some(call.request_time + 100_000);
+            call.complete_time = Some(call.request_time + 200_000);
+            call.model = if index == 0 {
+                "first-model"
+            } else {
+                "last-model"
+            }
+            .into();
+            call.finish_reason = Some(if index == 0 { "tool_use" } else { "end_turn" }.into());
+            call.input_tokens = Some(11 + index);
+            call.output_tokens = Some(3 + index);
+            call.cache_read_input_tokens = Some(5 + index);
+            call.cache_creation_input_tokens = Some(7 + index);
+            call.request_body = Some("q".repeat(1024 * 1024));
+            call.response_body = Some("r".repeat(1024 * 1024));
+            call.request_headers = vec![("x-large-request".into(), "h".repeat(64 * 1024))];
+            call.response_headers = vec![("x-large-response".into(), "j".repeat(64 * 1024))];
+            call.process = Some(h_common::process::ProcessInfo::new(42, "test-agent"));
+            identified.agent.session_id = "compact-session".into();
+            identified.agent.is_user_turn_start = Some(index == 0);
+            identified.agent.is_turn_terminal = index == 1;
+            identified.agent.user_input = Some(if index == 0 { "界" } else { "续" }.repeat(4096));
+            identified.agent.assistant_text =
+                Some(if index == 0 { "中" } else { "终" }.repeat(4096));
+            identified.agent.agent_topology = Some(if index == 0 {
+                AgentTopology::SingleAgent
+            } else {
+                AgentTopology::Orchestrator
+            });
+            identified.agent.suspicious_signals = vec![SuspiciousSignal::UnknownToolName {
+                name: "odd-tool".into(),
+            }];
+
+            let storage_call = identified.call.clone();
+            let full_call = Arc::downgrade(&storage_call);
+            assert!(tracker
+                .ingest_at(identified, now + Duration::from_millis(u64::from(index)))
+                .is_empty());
+            assert_eq!(
+                storage_call.request_body.as_ref().unwrap().len(),
+                1024 * 1024
+            );
+            assert!(storage_call
+                .request_body
+                .as_ref()
+                .unwrap()
+                .bytes()
+                .all(|b| b == b'q'));
+            assert_eq!(
+                storage_call.response_body.as_ref().unwrap().len(),
+                1024 * 1024
+            );
+            assert!(storage_call
+                .response_body
+                .as_ref()
+                .unwrap()
+                .bytes()
+                .all(|b| b == b'r'));
+            assert_eq!(storage_call.request_headers[0].1, "h".repeat(64 * 1024));
+            assert_eq!(storage_call.response_headers[0].1, "j".repeat(64 * 1024));
+            assert_eq!(storage_call.process.as_ref().unwrap().pid, 42);
+            drop(storage_call);
+            assert!(
+                full_call.upgrade().is_none(),
+                "turn pending must not retain the full call after storage releases it"
+            );
+        }
+
+        // Text retained for turn previews must be bounded too; full text remains
+        // on the independently owned storage call, never in this metadata buffer.
+        for buffered in tracker.buffers.values().flat_map(|b| b.pending.values()) {
+            assert!(
+                buffered
+                    .ic
+                    .agent
+                    .user_input
+                    .as_ref()
+                    .unwrap()
+                    .chars()
+                    .count()
+                    <= 501
+            );
+            assert!(
+                buffered
+                    .ic
+                    .agent
+                    .assistant_text
+                    .as_ref()
+                    .unwrap()
+                    .chars()
+                    .count()
+                    <= 501
+            );
+        }
+        let active = tracker.snapshot_active();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].status, TraceStatus::InProgress);
+        assert_eq!(active[0].span_ids, ["opening", "terminal"]);
+        let active_id = active[0].turn_id.clone();
+        let turns = drain_completed(tracker.advance_time_at(
+            2_200_000,
+            "compact-source",
+            now + Duration::from_secs(2),
+        ));
+        assert_eq!(turns.len(), 1);
+        let turn = &turns[0];
+        assert_eq!(turn.turn_id, active_id);
+        assert_eq!(turn.status, TraceStatus::Complete);
+        assert_eq!(turn.source_id, "compact-source");
+        assert_eq!(turn.session_id, "compact-session");
+        assert_eq!(turn.wire_api, "anthropic");
+        assert_eq!(turn.agent_kind, "test");
+        assert_eq!(turn.client_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(turn.server_ip, "127.0.0.1".parse::<IpAddr>().unwrap());
+        assert_eq!(turn.start_time_us, 1_000_000);
+        assert_eq!(turn.end_time_us, 2_200_000);
+        assert_eq!(turn.duration_ms, 1200);
+        assert_eq!(turn.call_count, 2);
+        assert_eq!(turn.span_ids, ["opening", "terminal"]);
+        assert_eq!(turn.models_used, ["first-model", "last-model"]);
+        assert!(turn.subagents_used.is_empty());
+        assert_eq!(turn.total_input_tokens, 23);
+        assert_eq!(turn.total_output_tokens, 7);
+        assert_eq!(turn.total_cache_read_input_tokens, 11);
+        assert_eq!(turn.total_cache_creation_input_tokens, 15);
+        assert_eq!(turn.final_finish_reason.as_deref(), Some("end_turn"));
+        assert_eq!(turn.user_call_id.as_deref(), Some("opening"));
+        assert_eq!(turn.final_call_id.as_deref(), Some("terminal"));
+        assert_eq!(
+            turn.user_input_preview,
+            Some(format!("{}…", "界".repeat(500)))
+        );
+        assert_eq!(
+            turn.final_answer_preview,
+            Some(format!("{}…", "终".repeat(500)))
+        );
+        assert_eq!(turn.tool_surfaces, [ToolSurface::Mcp, ToolSurface::Cli]);
+        assert_eq!(turn.tool_call_total, 5);
+        assert_eq!(turn.agent_topology, Some(AgentTopology::Orchestrator));
+        assert_eq!(turn.suspicious_skills.len(), 1);
+        assert_eq!(turn.suspicious_skills[0].tool_name, "odd-tool");
+        assert_eq!(turn.suspicious_skills[0].reason, "unknown_tool_name");
+        assert!(tracker.snapshot_active().is_empty());
+        assert_eq!(tracker.active_count(), 0);
+    }
+
+    // @scenario TURN-COMPACT-001 unit
+    #[test]
+    fn compact_pending_preserves_pid_fallback_without_full_call_ownership() {
+        let mut tracker = mk_tracker_no_grace();
+        let mut identified = crate::test_support::make_call("pid-call", None, 0, &[]);
+        Arc::get_mut(&mut identified.call).unwrap().process =
+            Some(h_common::process::ProcessInfo::new(73, "test-agent"));
+        identified.agent.session_id = "pid-session".into();
+        identified.agent.user_input = Some("observed continuation".into());
+        let storage_call = identified.call.clone();
+        let full_call = Arc::downgrade(&storage_call);
+        assert!(tracker.ingest(identified).is_empty());
+        drop(storage_call);
+        assert!(
+            full_call.upgrade().is_none(),
+            "PID evidence must not retain the raw call"
+        );
+        let turns = drain_completed(tracker.flush_all());
+        assert_eq!(
+            turns.len(),
+            1,
+            "PID fallback must still keep a missed-opening turn"
+        );
+        assert_eq!(turns[0].status, TraceStatus::Incomplete);
+        assert_eq!(turns[0].span_ids, ["pid-call"]);
+        assert_eq!(
+            turns[0].user_input_preview.as_deref(),
+            Some("observed continuation")
+        );
+        assert_eq!(
+            tracker
+                .metrics
+                .counter(Metric::TurnKeptByPidAttribution)
+                .get(),
+            1
+        );
     }
 
     #[test]
@@ -1387,8 +1462,7 @@ mod tests {
     #[test]
     fn pid_attribution_keeps_turn_when_opening_call_missed() {
         let metrics = test_metrics();
-        let mut t =
-            TurnTracker::new(TrackerConfig::default(), metrics.clone());
+        let mut t = TurnTracker::new(TrackerConfig::default(), metrics.clone());
 
         // Two continuation calls (tool_result bodies → is_user_turn_start=false),
         // both carrying the same eBPF PID. The second closes the turn (end_turn).
@@ -1427,8 +1501,7 @@ mod tests {
         // fire — a partition with no user-start and no process attribution
         // is still discarded, exactly as before.
         let metrics = test_metrics();
-        let mut t =
-            TurnTracker::new(TrackerConfig::default(), metrics.clone());
+        let mut t = TurnTracker::new(TrackerConfig::default(), metrics.clone());
 
         let c1 = anthropic_continuation_call("S", 1_000_000, "tool_use", false);
         let c2 = anthropic_continuation_call("S", 2_000_000, "end_turn", false);
@@ -1446,10 +1519,7 @@ mod tests {
             0,
             "fallback must not fire without PID"
         );
-        assert_eq!(
-            metrics.counter(Metric::TurnDiscardedNoUserStart).get(),
-            1,
-        );
+        assert_eq!(metrics.counter(Metric::TurnDiscardedNoUserStart).get(), 1,);
     }
 
     #[test]
@@ -1603,7 +1673,7 @@ mod tests {
         let mut t = mk_tracker_no_grace();
         let mut c = codex_call("s1", "t1", "message", "completed");
         c.response_body = Some(
-            r#"{"output":[
+            r#"{"status":"completed","output":[
                 {"type":"reasoning","summary":[]},
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done."}]}
             ]}"#
@@ -1696,7 +1766,7 @@ mod tests {
         c2.request_time = 2_000_000;
         c2.complete_time = Some(2_500_000);
         c2.response_body = Some(
-            r#"{"output":[
+            r#"{"status":"completed","output":[
                 {"type":"message","role":"assistant","content":[{"type":"output_text","text":"done."}]}
             ]}"#
             .to_string(),
@@ -1742,6 +1812,8 @@ mod tests {
             TurnTracker::with_registry(TrackerConfig::default(), test_metrics(), Some(reg.clone()));
         (t, reg)
     }
+
+    include!("tracker_longrun_tests.rs");
 
     fn registry_snapshot(reg: &crate::model::ActiveTraceRegistry) -> Vec<Trace> {
         reg.read().unwrap().values().cloned().collect()

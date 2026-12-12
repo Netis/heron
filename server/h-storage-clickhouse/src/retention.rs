@@ -68,6 +68,7 @@ impl ClickHouseBackend {
     }
 
     pub(crate) async fn apply_retention(&self, policy: RetentionPolicy) -> Result<RetentionReport> {
+        let _pairing_gate = self.pairing_gate.lock().await;
         let mut report = RetentionReport::default();
         // Tables touched this sweep — used to drive the optional OPTIMIZE FINAL.
         let mut swept: Vec<&'static str> = Vec::new();
@@ -96,10 +97,14 @@ impl ClickHouseBackend {
         if let Some(cutoff) = policy.traces_before {
             let us = cutoff_micros(cutoff)?;
             let predicate = format!("end_time < fromUnixTimestamp64Micro({us})");
+            // Auxiliary deletion must finish before authoritative deletion.
+            // Failed/partial repair always re-reads traces, skipping missing IDs.
+            self.exec(&format!("ALTER TABLE trace_pair_candidates DELETE WHERE {predicate} SETTINGS mutations_sync=1")).await?;
             report.traces_deleted = self.count_where("traces", &predicate).await?;
             self.exec(&format!("DELETE FROM traces WHERE {predicate}"))
                 .await?;
             swept.push("traces");
+            swept.push("trace_pair_candidates");
         }
 
         // Per-granularity metrics sweep. For each (label, cutoff) pair, delete
@@ -111,8 +116,9 @@ impl ClickHouseBackend {
         for (label, cutoff) in &policy.metrics_before {
             let us = cutoff_micros(*cutoff)?;
             let label_lit = label.replace('\'', "''");
-            let predicate =
-                format!("granularity = '{label_lit}' AND timestamp < fromUnixTimestamp64Micro({us})");
+            let predicate = format!(
+                "granularity = '{label_lit}' AND timestamp < fromUnixTimestamp64Micro({us})"
+            );
 
             let n = self.count_where("llm_metrics", &predicate).await?;
             self.exec(&format!("DELETE FROM llm_metrics WHERE {predicate}"))

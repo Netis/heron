@@ -764,7 +764,7 @@ mod tests {
         // openclaw inspects the response body — `message`-only output is
         // terminal, presence of any `*_call` is not.
         let wires = crate::wire_apis::build_default_wire_api_registry();
-        let resp_terminal = r#"{"output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
+        let resp_terminal = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}]}"#;
         let mut c = call(wa::OPENAI_RESPONSES, None, Some(resp_terminal));
         assert!(OpenClawProfile.is_turn_terminal(&c.ctx(), &wires));
         c.set_response_body(

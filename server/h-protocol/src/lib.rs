@@ -25,4 +25,7 @@ pub type Result<T> = std::result::Result<T, ProtocolError>;
 
 pub use flow::WorkerInput;
 pub use joiner::{HttpExchange, HttpJoiner, HttpJoinerEvent};
-pub use stage::{spawn_flow_dispatcher, spawn_http_joiner_stage, spawn_protocol_stage};
+pub use stage::{
+    spawn_flow_dispatcher, spawn_http_joiner_stage, spawn_http_joiner_stage_with_excluded_paths,
+    spawn_protocol_stage,
+};

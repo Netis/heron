@@ -2,9 +2,9 @@
 //! support (`query_pair_candidates` / `update_trace_metadata`).
 //!
 //! `traces` is `ReplacingMergeTree(_version)`: it is the only mutated
-//! table. Writes insert with `_version = end_time` (micros); reads use `FINAL`;
+//! authoritative table. Writes insert with `_version = end_time` (micros); reads use `FINAL`;
 //! `update_trace_metadata` reads the full row (FINAL), merges the JSON patch, and
-//! re-inserts the whole row with a wall-clock-micros `_version` so the latest
+//! re-inserts the whole row with a checked strictly increasing `_version` so the latest
 //! metadata wins on the next FINAL read.
 
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -26,7 +26,7 @@ use crate::ClickHouseBackend;
 /// `DateTime64(6)` columns surfaced as `i64` micros so they deserialize into
 /// `TurnRow`'s `i64` fields and round-trip on re-insert. Used by
 /// `update_trace_metadata`'s read-modify-write.
-const TURN_ROW_SELECT: &str = "turn_id, source_id, session_id, wire_api, agent_kind, \
+pub(crate) const TURN_ROW_SELECT: &str = "turn_id, source_id, session_id, wire_api, agent_kind, \
      client_ip, server_ip, \
      toUnixTimestamp64Micro(start_time) AS start_time, \
      toUnixTimestamp64Micro(end_time) AS end_time, \
@@ -69,7 +69,7 @@ fn extract_proxy_fields(
     (role, peer_id, peer_ids)
 }
 
-fn now_micros() -> u64 {
+pub(crate) fn now_micros() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_micros() as u64)
@@ -135,23 +135,6 @@ struct TraceDetailRow {
     tool_call_total: u32,
     agent_topology: Option<String>,
     suspicious_skills_json: Option<String>,
-}
-
-#[derive(Row, Deserialize)]
-struct PairCandidateRow {
-    turn_id: String,
-    session_id: String,
-    agent_kind: String,
-    wire_api: String,
-    start_time_us: i64,
-    end_time_us: i64,
-    call_count: u32,
-    total_input_tokens: u64,
-    total_output_tokens: u64,
-    final_finish_reason: Option<String>,
-    models_used: Option<String>,
-    client_ip: String,
-    server_ip: String,
 }
 
 #[derive(Row, Deserialize)]
@@ -405,45 +388,7 @@ impl ClickHouseBackend {
         start_us: i64,
         end_us: i64,
     ) -> Result<Vec<PairCandidate>> {
-        let ts_pred = time_where("start_time", start_us, end_us);
-        let sql = format!(
-            "SELECT turn_id, session_id, agent_kind, wire_api, \
-             toUnixTimestamp64Micro(start_time) AS start_time_us, \
-             toUnixTimestamp64Micro(end_time) AS end_time_us, \
-             call_count, total_input_tokens, total_output_tokens, \
-             final_finish_reason, models_used, client_ip, server_ip \
-             FROM traces FINAL \
-             WHERE {ts_pred} \
-               AND JSONExtractString(coalesce(metadata, ''), 'proxy', 'role') = '' \
-             ORDER BY start_time ASC"
-        );
-        let rows = self
-            .client
-            .query(&sql)
-            .fetch_all::<PairCandidateRow>()
-            .await
-            .map_err(|e| ch_err("query_pair_candidates", e))?;
-        Ok(rows
-            .into_iter()
-            .map(|r| {
-                let models = parse_json_string_list(r.models_used.as_deref());
-                let primary_model = models.first().cloned();
-                PairCandidate {
-                    turn_id: r.turn_id,
-                    session_id: r.session_id,
-                    agent_kind: r.agent_kind,
-                    wire_api: r.wire_api,
-                    start_time_us: r.start_time_us,
-                    end_time_us: r.end_time_us,
-                    call_count: r.call_count,
-                    total_input_tokens: r.total_input_tokens,
-                    total_output_tokens: r.total_output_tokens,
-                    final_finish_reason: r.final_finish_reason,
-                    primary_model,
-                    network_view: format!("{}->{}", r.client_ip, r.server_ip),
-                }
-            })
-            .collect())
+        self.indexed_pair_candidates(start_us, end_us).await
     }
 
     pub(crate) async fn update_trace_metadata(
@@ -451,9 +396,10 @@ impl ClickHouseBackend {
         turn_id: &str,
         patch: serde_json::Value,
     ) -> Result<()> {
+        let _gate = self.pairing_gate.lock().await;
         // Read-modify-write on ReplacingMergeTree: fetch the current full row
         // (FINAL = latest version), shallow-merge the patch into metadata, and
-        // re-insert with a strictly-greater `_version` (wall-clock micros).
+        // re-insert with a checked strictly-greater `_version`.
         let sql = format!(
             "SELECT {TURN_ROW_SELECT} FROM traces FINAL WHERE turn_id = '{}' LIMIT 1",
             escape_str(turn_id)
@@ -471,23 +417,33 @@ impl ClickHouseBackend {
             return Ok(());
         };
 
-        let mut base = row
-            .metadata
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-            .unwrap_or_else(|| serde_json::json!({}));
-        if !base.is_object() {
-            base = serde_json::json!({});
-        }
-        if let (Some(obj), Some(patch_obj)) = (base.as_object_mut(), patch.as_object()) {
-            for (k, v) in patch_obj {
-                obj.insert(k.clone(), v.clone());
-            }
-        }
-        row.metadata = Some(base.to_string());
-        row._version = now_micros();
+        row.metadata = Some(merge_trace_metadata(row.metadata.as_deref(), &patch));
+        row._version = next_trace_version(row._version, now_micros())?;
 
         insert_all!(self.client, "traces", TurnRow, vec![row]);
+        #[cfg(test)]
+        self.pairing_faults.trace_chunk()?;
         Ok(())
     }
+}
+
+/// Never let a metadata update lose to a source clock in the future.
+pub(crate) fn next_trace_version(previous: u64, now: u64) -> Result<u64> {
+    let next = previous
+        .checked_add(1)
+        .ok_or_else(|| AppError::Storage("ClickHouse trace metadata version exhausted".into()))?;
+    Ok(now.max(next))
+}
+
+pub(crate) fn merge_trace_metadata(current: Option<&str>, patch: &serde_json::Value) -> String {
+    let mut base = current
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .filter(|v| v.is_object())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(base), Some(patch)) = (base.as_object_mut(), patch.as_object()) {
+        for (key, value) in patch {
+            base.insert(key.clone(), value.clone());
+        }
+    }
+    base.to_string()
 }

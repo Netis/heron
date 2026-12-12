@@ -17,6 +17,37 @@ use h_llm::model::{ApiType, LlmCall};
 use h_llm::profile::{parse_bodies, CallCtx};
 use h_llm::wire_apis as wa;
 
+use crate::journal::{Journal, Table};
+
+pub(crate) struct TextPayload {
+    pub request_body: Option<String>,
+    pub response_body: Option<String>,
+    pub request_headers: Option<String>,
+    pub response_headers: Option<String>,
+    pub tokens_estimated: bool,
+}
+
+pub(crate) fn payload_utf8(bytes: Option<Vec<u8>>) -> Result<Option<String>> {
+    bytes
+        .map(String::from_utf8)
+        .transpose()
+        .map_err(|e| AppError::Storage(format!("journal text payload is not UTF-8: {e}")))
+}
+
+pub(crate) fn hydrate_span_payload(conn: &Connection, id: &str) -> Result<Option<TextPayload>> {
+    Journal::hydrate(conn, Table::Spans, id)?
+        .map(|payload| {
+            Ok(TextPayload {
+                request_body: payload_utf8(payload.request_body)?,
+                response_body: payload_utf8(payload.response_body)?,
+                request_headers: payload_utf8(payload.request_headers)?,
+                response_headers: payload_utf8(payload.response_headers)?,
+                tokens_estimated: payload.tokens_estimated,
+            })
+        })
+        .transpose()
+}
+
 pub(crate) use h_storage::convert::{
     derive_tokens_estimated, headers_to_json, parse_json_string_list,
 };
@@ -96,24 +127,38 @@ pub(crate) fn extract_full_text(
     agent_kind: &str,
     call_id: Option<&str>,
     kind: ExtractKind,
-) -> Option<String> {
-    let call_id = call_id?;
+) -> Result<Option<String>> {
+    let Some(call_id) = call_id else {
+        return Ok(None);
+    };
     let registry = build_default_registry();
-    let profile = registry.find_by_name(agent_kind)?;
+    let Some(profile) = registry.find_by_name(agent_kind) else {
+        return Ok(None);
+    };
 
     let sql = match kind {
         ExtractKind::User => "SELECT request_body, wire_api FROM spans WHERE id = ?",
         ExtractKind::Assistant => "SELECT response_body, wire_api FROM spans WHERE id = ?",
     };
-    let (body, wire_api_stored): (Option<String>, String) = conn
-        .query_row(sql, duckdb::params![call_id], |row| {
+    let (inline_body, wire_api_stored): (Option<String>, String) =
+        match conn.query_row(sql, duckdb::params![call_id], |row| {
             Ok((row.get(0)?, row.get(1)?))
-        })
-        .ok()?;
-    // Resolve the stored value back to its static constant. An unknown value
-    // means the DB has a wire_api this binary no longer knows about — drop
-    // the extraction rather than fabricate one.
-    let wire_api = wa::by_name(&wire_api_stored)?;
+        }) {
+            Ok(value) => value,
+            Err(duckdb::Error::QueryReturnedNoRows) => return Ok(None),
+            Err(e) => return Err(AppError::Storage(format!("read full text: {e}"))),
+        };
+    // Unknown historical wire APIs cannot be extracted by this binary.
+    let Some(wire_api) = wa::by_name(&wire_api_stored) else {
+        return Ok(None);
+    };
+    let body = match hydrate_span_payload(conn, call_id)? {
+        Some(payload) => match kind {
+            ExtractKind::User => payload.request_body,
+            ExtractKind::Assistant => payload.response_body,
+        },
+        None => inline_body,
+    };
     let (request_body, response_body) = match kind {
         ExtractKind::User => (body, None),
         ExtractKind::Assistant => (None, body),
@@ -160,10 +205,10 @@ pub(crate) fn extract_full_text(
     };
     let (req, resp) = parse_bodies(&call);
     let ctx = CallCtx::new(&call, req.as_ref(), resp.as_ref());
-    match kind {
+    Ok(match kind {
         ExtractKind::User => profile.extract_user_input(&ctx),
         ExtractKind::Assistant => profile.extract_assistant_text(&ctx),
-    }
+    })
 }
 
 /// Batch version of `extract_full_text`. Given `(agent_kind, call_id)` pairs
@@ -178,11 +223,11 @@ pub(crate) fn extract_full_text_batch(
     conn: &Connection,
     kind: ExtractKind,
     requests: &[(String, String)], // (agent_kind, call_id)
-) -> std::collections::HashMap<String, String> {
+) -> Result<std::collections::HashMap<String, String>> {
     use std::collections::HashMap;
     let mut out: HashMap<String, String> = HashMap::new();
     if requests.is_empty() {
-        return out;
+        return Ok(out);
     }
 
     // Build agent_kind lookup keyed by call_id (last-writer-wins if a call id
@@ -202,23 +247,28 @@ pub(crate) fn extract_full_text_batch(
 
     let registry = build_default_registry();
 
-    let Ok(mut stmt) = conn.prepare(&sql) else {
-        return out;
-    };
+    let mut stmt = conn
+        .prepare(&sql)
+        .map_err(|e| AppError::Storage(format!("prepare full text: {e}")))?;
     let params: Vec<&dyn duckdb::ToSql> =
         span_ids.iter().map(|s| s as &dyn duckdb::ToSql).collect();
-    let Ok(mut rows) = stmt.query(duckdb::params_from_iter(params.iter().copied())) else {
-        return out;
-    };
+    let mut rows = stmt
+        .query(duckdb::params_from_iter(params.iter().copied()))
+        .map_err(|e| AppError::Storage(format!("query full text: {e}")))?;
 
-    while let Ok(Some(row)) = rows.next() {
-        let Ok(id): std::result::Result<String, _> = row.get(0) else {
-            continue;
-        };
-        let Ok(wire_api_stored): std::result::Result<String, _> = row.get(1) else {
-            continue;
-        };
-        let body: Option<String> = row.get(2).ok();
+    while let Some(row) = rows
+        .next()
+        .map_err(|e| AppError::Storage(format!("read full text: {e}")))?
+    {
+        let id: String = row
+            .get(0)
+            .map_err(|e| AppError::Storage(format!("read full text id: {e}")))?;
+        let wire_api_stored: String = row
+            .get(1)
+            .map_err(|e| AppError::Storage(format!("read full text wire API: {e}")))?;
+        let inline_body: Option<String> = row
+            .get(2)
+            .map_err(|e| AppError::Storage(format!("read inline full text: {e}")))?;
         let Some(wire_api) = wa::by_name(&wire_api_stored) else {
             continue;
         };
@@ -227,6 +277,13 @@ pub(crate) fn extract_full_text_batch(
         };
         let Some(profile) = registry.find_by_name(agent_kind) else {
             continue;
+        };
+        let body = match hydrate_span_payload(conn, &id)? {
+            Some(payload) => match kind {
+                ExtractKind::User => payload.request_body,
+                ExtractKind::Assistant => payload.response_body,
+            },
+            None => inline_body,
         };
 
         let (request_body, response_body) = match kind {
@@ -281,7 +338,7 @@ pub(crate) fn extract_full_text_batch(
         }
     }
 
-    out
+    Ok(out)
 }
 
 /// Convert a `SystemTime` into a DuckDB microsecond-precision timestamp value.

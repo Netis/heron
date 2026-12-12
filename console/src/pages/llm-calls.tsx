@@ -94,7 +94,7 @@ function CellValue({ item, column }: { item: LlmCallListItem; column: SortKey })
         </span>
       )
     case "finish_reason":
-      return <FinishBadge reason={item.finish_reason} />
+      return <FinishBadge reason={item.finish_reason} isStream={item.is_stream} statusCode={item.status_code} />
     case "ttft_ms":
       if (item.ttft_ms == null) {
         return <span className="tabular-nums text-muted-foreground">—</span>

@@ -520,7 +520,7 @@ mod tests {
     fn is_turn_terminal_delegates_to_wire_api_helper() {
         // Behavioral coverage lives in wire_apis::openai::responses::terminal_helper_tests.
         // This test only confirms the profile actually delegates to that helper.
-        let body = r#"{"output":[{"type":"message","role":"assistant","content":[]}]}"#;
+        let body = r#"{"status":"completed","output":[{"type":"message","role":"assistant","content":[]}]}"#;
         let mut c = call_with(wa::OPENAI_RESPONSES, vec![], None);
         c.set_response_body(body);
         let wa_reg = crate::wire_apis::build_default_wire_api_registry();
